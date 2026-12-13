@@ -1,0 +1,45 @@
+# 来源：WAYLON/ashare-quant-strategies 第 004 篇《短期低开涨停套利策略》
+# 原策略为聚宽日内实现，此处改写为日线/分钟均可判定的分析口径。
+
+name: gap_down_limit_up_arb
+display_name: 低开涨停套利
+description: 昨日涨停但未连板、位置偏低、今日低开 3%-4% 的个股短线套利机会，不留隔夜仓。
+category: reversal
+core_rules: [6]
+required_tools:
+  - get_daily_history
+  - get_realtime_quote
+aliases: [低开涨停套利, 低开反包, 涨停低开]
+default_active: false
+default_router: false
+default_priority: 120
+market_regimes: [volatile]
+
+instructions: |
+  **低开涨停套利（Gap-down Limit-up Arbitrage）**
+
+  适用场景：情绪不弱的短线环境，寻找“昨日涨停、今日低开、位置不高”的日内套利机会。
+
+  一、资格前提（不满足则直接排除）
+
+  1. 昨日收盘价等于涨停价（昨日涨停）。
+  2. 近 10 个交易日涨停次数为 1，即不是连板股（连板股分歧大，不做）。
+  3. 剔除 ST、停牌、上市不足 250 个交易日的次新股，以及科创板（688）、北交所（4/8 开头）、创业板（30 开头）。
+
+  二、位置与低开幅度
+
+  1. 用 `get_daily_history` 取近 60 个交易日最高价 H 与最低价 L，计算相对位置 `rp = (C - L) / (H - L)`。
+  2. 要求 `rp <= 0.5`，即股价仍处于 60 日区间的下半区，避免高位接力。
+  3. 用 `get_realtime_quote` 取今日开盘价，要求 `今开 / 昨收` 落在 0.96—0.97 之间，即低开 3%-4%。低开不足视为分歧不够，低开过度视为承接失败，都不做。
+
+  三、出场规则（必须写清）
+
+  1. 日内若价格回到涨停价附近但未封板，且已有盈利，提示止盈。
+  2. 收盘前必须清仓，不持有隔夜仓。
+  3. 若当日跌回开盘价下方且无承接（分时走弱），提示止损。
+
+  四、输出要求
+
+  - 明确给出“可做 / 不可做”，不可做时说明卡在哪一条。
+  - 给出参考止损位（今日开盘价下方）与预期持有周期（当日）。
+  - 评分调整：满足全部前提且低开幅度落在区间内，`sentiment_score +10`；昨日为连板、或 rp > 0.5，`sentiment_score -10`。

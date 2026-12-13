@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -91,6 +92,7 @@ from src.webui_frontend import prepare_webui_frontend_assets
 from src.config import get_config, Config
 from src.logging_config import setup_logging
 from src.brokers.futu.portfolio import FutuPortfolioError
+from src.services.tzzb_mcp_client import TzzbMcpError
 from src.core.analysis_run_marker import (
     record_analysis_run_marker,
     should_skip_startup_immediate_run,
@@ -309,6 +311,7 @@ def parse_arguments() -> argparse.Namespace:
   python main.py --stocks 600519,000001  # 指定分析特定股票
   python main.py --stocks sh000016,000300.CSI,930955.CSI  # 指定分析已登记指数（sh/sz 前缀或 .CSI alias）
   python main.py --portfolio futu   # 使用 Futu 真实正股持仓（覆盖 --stocks）
+  python main.py --portfolio tzzb   # 使用同花顺投资账本持仓（MCP，首次需 OAuth 授权）
   python main.py --no-notify        # 不发送推送通知
   python main.py --check-notify     # 检查通知配置，不发送通知
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
@@ -339,8 +342,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         '--portfolio',
         type=str.lower,
-        choices=('futu',),
-        help='使用券商真实持仓作为股票列表；当前支持 futu，并覆盖 --stocks/STOCK_LIST'
+        choices=('futu', 'tzzb'),
+        help='使用券商真实持仓作为股票列表；支持 futu（Futu OpenD）和 tzzb（同花顺投资账本 MCP），并覆盖 --stocks/STOCK_LIST'
     )
 
     parser.add_argument(
@@ -550,6 +553,9 @@ def _compute_trading_day_filter(
     return (filtered_codes, effective_region, should_skip_all)
 
 
+_AMBIGUOUS_BARE_CODE_RE = re.compile(r"^\d{4}$")
+
+
 def _classify_stock_list_tokens(
     tokens: List[str],
     *,
@@ -567,6 +573,23 @@ def _classify_stock_list_tokens(
     rejection, so callers exit without running analysis.
     """
     targets = [parse_analysis_target(t) for t in tokens]
+    ambiguous = [
+        (token, target)
+        for token, target in zip(tokens, targets)
+        if _AMBIGUOUS_BARE_CODE_RE.match((token or "").strip())
+        and not str(target.canonical_id or "").lower().endswith((".t", ".ks", ".kq"))
+    ]
+    if ambiguous:
+        # PowerShell 会把未加引号的 002922 当整数传成 2922（前导零丢失），
+        # 之后会被解析成港股并在数据源侧全线失败，却仍落一份错误市场的报告。
+        # 4 位裸数字只有日股/韩股语境合法，未解析到 .T/.KS/.KQ 时按输入错误拒绝。
+        logger.error(
+            "%s 包含 4 位裸数字代码 %s，疑似前导零丢失（例如 002922 被 shell 当作整数传成 2922）。"
+            "请给代码加引号，或使用显式前缀，如 --stocks \"sz002922\"。本轮不执行任何分析。",
+            entry_label,
+            ",".join(token for token, _ in ambiguous),
+        )
+        return None
     unsupported = [
         (token, target.unsupported_reason or "unsupported target")
         for token, target in zip(tokens, targets)
@@ -645,8 +668,21 @@ def _resolve_portfolio_stock_codes(args: argparse.Namespace) -> Optional[List[st
     portfolio = str(getattr(args, "portfolio", "") or "").strip().lower()
     if not portfolio:
         return None
-    if portfolio != "futu":  # argparse prevents this for CLI callers; keep API callers safe.
+    if portfolio not in {"futu", "tzzb"}:  # argparse prevents this for CLI callers; keep API callers safe.
         raise ValueError(f"不支持的 portfolio: {portfolio}")
+
+    if portfolio == "tzzb":
+        from src.services.tzzb_portfolio_sync import load_tzzb_stock_codes
+
+        stock_codes = [
+            canonical_stock_code(code)
+            for code in load_tzzb_stock_codes(
+                allow_interactive_auth=not bool(getattr(args, "schedule", False))
+            )
+            if (code or "").strip()
+        ]
+        logger.info("portfolio=tzzb 已覆盖 stocks/STOCK_LIST，使用 %d 只投资账本持仓", len(stock_codes))
+        return stock_codes
 
     from src.brokers.futu.portfolio import load_futu_stock_codes
 
@@ -2106,6 +2142,13 @@ def main() -> int:
                     raise
                 logger.exception(
                     "Futu 持仓导入失败，Web/API 服务继续运行: %s",
+                    exc,
+                )
+            except TzzbMcpError as exc:
+                if not start_serve:
+                    raise
+                logger.exception(
+                    "投资账本持仓导入失败，Web/API 服务继续运行: %s",
                     exc,
                 )
             else:

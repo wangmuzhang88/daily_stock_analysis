@@ -2,7 +2,9 @@ import React from 'react';
 import type { AnalysisResult, AnalysisReport } from '../../types/analysis';
 import { ReportOverview } from './ReportOverview';
 import { ReportStrategy } from './ReportStrategy';
+import { PriorAnalysisEvaluationCard } from './PriorAnalysisEvaluationCard';
 import { ReportNews } from './ReportNews';
+import { ReportTdxIntel } from './ReportTdxIntel';
 import { ReportDetails } from './ReportDetails';
 import { ReportDiagnostics } from './ReportDiagnostics';
 import { AnalysisContextSummary } from './AnalysisContextSummary';
@@ -69,10 +71,25 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
       />
 
       {/* 策略点位区 */}
-      <ReportStrategy strategy={strategy} language={reportLanguage} />
+      <ReportStrategy
+        strategy={strategy}
+        stockCode={meta.assetType === 'index' ? undefined : meta.stockCode}
+        stockName={meta.stockName}
+        language={reportLanguage}
+      />
+
+      {/* 前次分析复盘 */}
+      <PriorAnalysisEvaluationCard
+        evaluation={details?.contextSnapshot?.prevEvaluation}
+        recentEvaluations={details?.contextSnapshot?.recentEvaluations}
+        language={reportLanguage}
+      />
 
       {/* 资讯区 */}
       <ReportNews recordId={recordId} limit={8} language={reportLanguage} />
+
+      {/* 通达信资讯（本次分析实际注入的新闻 / 研报） */}
+      <ReportTdxIntel intel={details?.tdxIntel} language={reportLanguage} />
 
       {/* 输入数据块低敏摘要 */}
       <AnalysisContextSummary

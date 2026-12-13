@@ -74,6 +74,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [可执行性闸门与行情数据质量](executability-and-data-quality.md) | 停牌/涨跌停封板判定、板块涨跌停边界、四态质量检查、扩展方式与预留接入点 |
 | [API 规格](architecture/api_spec.json) | FastAPI OpenAPI 规格产物 |
 | [贡献指南](CONTRIBUTING.md) | Issue、PR、测试、文档同步和协作要求 |
 

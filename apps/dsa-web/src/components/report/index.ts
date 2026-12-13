@@ -4,6 +4,7 @@ export * from './AnalysisContextSummary';
 export * from './MarketStructureCard';
 export * from './ReportOverview';
 export * from './ReportStrategy';
+export * from './PriorAnalysisEvaluationCard';
 export * from './ReportNews';
 export * from './ReportDetails';
 export * from './ReportMarkdown';

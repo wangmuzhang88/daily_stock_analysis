@@ -283,6 +283,92 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
 
     @patch("src.core.pipeline.get_market_now")
     @patch("src.core.pipeline.get_market_for_stock", return_value="cn")
+    def test_realtime_rolls_yesterday_to_latest_daily_bar(self, _mock_market, mock_now) -> None:
+        """实时行情跨交易日后，昨收应取上一根日线，而不是更早一天的数据。"""
+        today = date.today()
+        mock_now.return_value = datetime(
+            today.year, today.month, today.day, 10, 0, tzinfo=timezone.utc
+        )
+        latest_bar_date = (today - timedelta(days=3)).isoformat()
+        context = {
+            "code": "600498",
+            "date": latest_bar_date,
+            "today": {"close": 29.63, "volume": 83471676, "date": latest_bar_date},
+            "yesterday": {
+                "close": 31.29,
+                "volume": 111742138,
+                "date": (today - timedelta(days=4)).isoformat(),
+            },
+        }
+        quote = _make_realtime_quote(price=29.35, volume=31340000, change_pct=-0.94)
+        trend = TrendAnalysisResult(
+            code="600498",
+            trend_status=TrendStatus.BULL,
+            ma5=29.5,
+            ma10=29.2,
+            ma20=28.9,
+        )
+
+        enhanced = self.pipeline._enhance_context(context, quote, None, trend, "烽火通信")
+
+        self.assertEqual(enhanced["yesterday"]["close"], 29.63)
+        snapshot = self.pipeline.analyzer._build_market_snapshot(enhanced)
+        self.assertEqual(snapshot["prev_close"], "29.63")
+        self.assertEqual(snapshot["change_amount"], "-0.28")
+        self.assertEqual(snapshot["pct_chg"], "-0.94%")
+
+    @patch("src.core.pipeline.get_market_now")
+    @patch("src.core.pipeline.get_market_for_stock", return_value="cn")
+    def test_premarket_realtime_does_not_relabel_last_close_as_today(
+        self, _mock_market, mock_now
+    ) -> None:
+        """盘前阶段实时行情仍是上一交易日收盘，不得把旧数据标成当日。"""
+        today = date.today()
+        mock_now.return_value = datetime(
+            today.year, today.month, today.day, 0, 30, tzinfo=timezone.utc
+        )
+        last_bar_date = (today - timedelta(days=1)).isoformat()
+        context = {
+            "code": "605488",
+            "date": last_bar_date,
+            "today": {"close": 49.03, "volume": 36040000, "date": last_bar_date},
+            "yesterday": {
+                "close": 46.70,
+                "volume": 25000000,
+                "date": (today - timedelta(days=2)).isoformat(),
+            },
+        }
+        quote = _make_realtime_quote(price=49.03, volume=36040000, change_pct=4.99)
+        trend = TrendAnalysisResult(
+            code="605488",
+            trend_status=TrendStatus.BULL,
+            ma5=48.87,
+            ma10=51.27,
+            ma20=49.88,
+        )
+
+        enhanced = self.pipeline._enhance_context(
+            context,
+            quote,
+            None,
+            trend,
+            "福莱新材",
+            market_phase_context={"phase": "premarket"},
+        )
+
+        self.assertEqual(enhanced["today"]["close"], 49.03)
+        self.assertEqual(enhanced["today"]["date"], last_bar_date)
+        self.assertFalse(
+            str(enhanced["today"].get("data_source") or "").startswith("realtime:")
+        )
+        self.assertEqual(enhanced["yesterday"]["close"], 46.70)
+
+        snapshot = self.pipeline.analyzer._build_market_snapshot(enhanced)
+        self.assertEqual(snapshot["prev_close"], "46.70")
+        self.assertNotEqual(snapshot["change_amount"], "0.00")
+
+    @patch("src.core.pipeline.get_market_now")
+    @patch("src.core.pipeline.get_market_for_stock", return_value="cn")
     def test_realtime_metadata_and_partial_estimated_fields_are_propagated(
         self, _mock_market, mock_now
     ) -> None:

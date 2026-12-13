@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from inspect import getattr_static
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 import pandas as pd
 
@@ -36,6 +36,8 @@ from src.llm.generation_backend import GenerationError, GenerationResult
 from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
 from src.services.run_diagnostics import record_llm_run, record_llm_run_started
 from src.services.intelligence_service import IntelligenceService
+from src.services.retail_sentiment_service import RetailSentimentService
+from src.services.sector_flow_service import SectorFlowService
 from data_provider.base import DataFetcherManager
 
 logger = logging.getLogger(__name__)
@@ -805,12 +807,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
             raise backend_error
 
+        external_line = self._build_external_env_block()
         if not self.analyzer or not self.analyzer.is_available():
             logger.warning(
                 "[大盘] %s action=generate_review status=fallback_template reason=no_analyzer",
                 self._log_context(),
             )
-            return self._generate_template_review(overview, news)
+            return self._generate_template_review(
+                overview, news, external_line=external_line
+            )
 
         # 构建 Prompt
         prompt = self._build_review_prompt(overview, news)
@@ -894,13 +899,17 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 len(review),
             )
             # Inject structured data tables into LLM prose sections
-            return self._inject_data_into_review(review, overview, news)
+            return self._inject_data_into_review(
+                review, overview, news, external_line=external_line
+            )
 
         logger.warning(
             "[大盘] %s action=generate_review status=fallback_template reason=empty_llm_response",
             self._log_context(),
         )
-        return self._generate_template_review(overview, news)
+        return self._generate_template_review(
+            overview, news, external_line=external_line
+        )
 
     def _get_analyzer_generation_backend_config_error(self) -> Optional[GenerationError]:
         """Return analyzer backend config errors without relying on dynamic mock attributes."""
@@ -1065,6 +1074,22 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 "turnover_unit": self._get_turnover_unit_label(),
             }
 
+        if self.region == "cn":
+            retail_sentiment = RetailSentimentService(config=self.config).build_snapshot(
+                overview=overview,
+                news_items=list(news or []),
+            )
+            if retail_sentiment:
+                payload["retail_sentiment_index"] = retail_sentiment
+
+            sector_flow_service = SectorFlowService(config=self.config)
+            sector_fund_flow = sector_flow_service.build_snapshot()
+            if sector_fund_flow:
+                payload["sector_fund_flow"] = sector_fund_flow
+            elif sector_flow_service.is_enabled:
+                # 功能已开启但数据源不可用时显式标记，前端显示降级提示而不是整块消失
+                payload["sector_fund_flow_status"] = "unavailable"
+
         return payload
 
     def _supports_market_light(self) -> bool:
@@ -1131,10 +1156,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         review: str,
         overview: MarketOverview,
         news: Optional[List] = None,
+        *,
+        external_line: str = "",
     ) -> str:
         """Inject structured data tables into the corresponding LLM prose sections."""
         # Build data blocks
         stats_block = self._build_stats_block(overview)
+        external_block = external_line
+        summary_block = "\n".join(
+            part for part in (stats_block, external_block) if part
+        )
         indices_block = self._build_indices_block(overview)
         sector_block = self._build_sector_block(overview)
         patterns = (
@@ -1143,11 +1174,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             else _CHINESE_SECTION_PATTERNS
         )
 
-        if stats_block:
+        if summary_block:
             review = self._insert_after_section(
                 review,
                 patterns["market_summary"],
-                stats_block,
+                summary_block,
             )
 
         if indices_block:
@@ -1193,14 +1224,47 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         # Insert the block before the next heading, with spacing
         return text[:insert_pos].rstrip() + '\n\n' + block + '\n\n' + text[insert_pos:].lstrip('\n')
 
+    def _build_external_env_block(self) -> str:
+        """A股复盘固定输出美联储政策利率事实行；其它市场与失败场景不阻断。"""
+        if self.region != "cn":
+            return ""
+        try:
+            from src.services.macro_rate_context import (
+                get_policy_rate_snapshot,
+                render_cn_market_review_external_line,
+            )
+
+            return render_cn_market_review_external_line(get_policy_rate_snapshot())
+        except Exception as exc:  # noqa: BLE001 - 外部环境失败不影响复盘
+            logger.warning("%s 外部环境数据获取失败: %s", self._log_context(), exc)
+            return ""
+
+    @staticmethod
+    def _market_stats_presence(overview: MarketOverview) -> Tuple[bool, bool, bool]:
+        """Return (breadth, limit, turnover) availability so failed fetches are not rendered as zeros."""
+        return (
+            bool(overview.up_count or overview.down_count or overview.flat_count),
+            bool(overview.limit_up_count or overview.limit_down_count),
+            bool(overview.total_amount),
+        )
+
     def _build_stats_block(self, overview: MarketOverview) -> str:
         """Build market statistics block."""
-        has_stats = overview.up_count or overview.down_count or overview.total_amount
+        has_breadth, has_limit, has_turnover = self._market_stats_presence(overview)
+        has_stats = has_breadth or has_limit or has_turnover
         has_market_signal = bool(self._supports_market_light() and (overview.indices or has_stats))
-        if not has_stats and not has_market_signal:
-            return ""
+        language = self._get_review_language()
+        if not has_market_signal:
+            if not self.profile.has_market_stats:
+                return ""
+            # A 股复盘必须给出当前基本情况：数据源整体失败时显式标注，不能静默留空。
+            return (
+                "> Market breadth, limit-up/down and turnover data are unavailable (data source error)."
+                if language == "en"
+                else "> 涨跌家数、涨跌停与两市成交额数据暂不可用（数据源异常）。"
+            )
         light = self.build_market_light_snapshot(overview) if has_market_signal else None
-        if self._get_review_language() == "en":
+        if language == "en":
             lines = []
             if isinstance(light, dict):
                 lines.extend(
@@ -1212,14 +1276,28 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     ]
                 )
             if has_stats:
+                breadth_values = (
+                    f"Advancers {overview.up_count} / Decliners {overview.down_count} / "
+                    f"Flat {overview.flat_count}"
+                    if has_breadth
+                    else "breadth data unavailable"
+                )
+                limit_values = (
+                    f"Limit-up {overview.limit_up_count} / Limit-down {overview.limit_down_count}"
+                    if has_limit
+                    else "limit-up/down data unavailable"
+                )
+                turnover_values = (
+                    f"Turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
+                    if has_turnover
+                    else "turnover data unavailable"
+                )
                 if lines:
                     lines.append("")
-                lines.append(
-                    f"- **Breadth**: Advancers {overview.up_count} / Decliners {overview.down_count} / "
-                    f"Flat {overview.flat_count}; "
-                    f"Limit-up {overview.limit_up_count} / Limit-down {overview.limit_down_count}; "
-                    f"Turnover {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
-                )
+                lines.append(f"- **Breadth**: {breadth_values}; {limit_values}; {turnover_values}")
+            else:
+                if self.profile.has_market_stats:
+                    lines.append("- **Breadth**: data unavailable (data source error)")
             return "\n".join(lines)
         lines = []
         score = light["score"] if isinstance(light, dict) else None
@@ -1238,15 +1316,32 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if has_stats:
             if lines:
                 lines.append("")
+            breadth_row = (
+                f"{overview.up_count} / {overview.down_count} / {overview.flat_count}"
+                if has_breadth
+                else "数据暂不可用"
+            )
+            breadth_note = f"上涨占比(不含平盘) {up_ratio:.1%}" if participation else "-"
+            limit_row = (
+                f"{overview.limit_up_count} / {overview.limit_down_count}"
+                if has_limit
+                else "数据暂不可用"
+            )
+            limit_note = f"涨跌停差 {limit_spread:+d}" if has_limit else "-"
+            turnover_row = f"{overview.total_amount:.0f} 亿" if has_turnover else "数据暂不可用"
+            turnover_note = self._describe_turnover(overview.total_amount) if has_turnover else "-"
             lines.extend(
                 [
                     "| 指标 | 数值 | 观察 |",
                     "|------|------|------|",
-                    f"| 上涨/下跌/平盘 | {overview.up_count} / {overview.down_count} / {overview.flat_count} | 上涨占比(不含平盘) {up_ratio:.1%} |",
-                    f"| 涨停/跌停 | {overview.limit_up_count} / {overview.limit_down_count} | 涨跌停差 {limit_spread:+d} |",
-                    f"| 两市成交额 | {overview.total_amount:.0f} 亿 | {self._describe_turnover(overview.total_amount)} |",
+                    f"| 上涨/下跌/平盘 | {breadth_row} | {breadth_note} |",
+                    f"| 涨停/跌停 | {limit_row} | {limit_note} |",
+                    f"| 两市成交额 | {turnover_row} | {turnover_note} |",
                 ]
             )
+        else:
+            if self.profile.has_market_stats:
+                lines.append("- 涨跌家数与两市成交额：数据暂不可用（数据源异常）")
         return "\n".join(lines)
 
     @staticmethod
@@ -1359,7 +1454,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
     def _build_indices_block(self, overview: MarketOverview) -> str:
         """构建指数行情表格"""
         if not overview.indices:
-            return ""
+            # 指数行情是「当前基本情况」的核心，取数失败时显式标注，不能整块消失。
+            return (
+                "> Index quotes are unavailable (data source error); this section relies on "
+                "available news and sentiment data only."
+                if self._get_review_language() == "en"
+                else "> 指数行情数据暂不可用（数据源异常），本节仅基于可用新闻与情绪数据判断。"
+            )
         if self._get_review_language() == "en":
             lines = [
                 f"| Index | Last | Change % | Open | High | Low | Amplitude | Turnover ({self._get_turnover_unit_label()}) |",
@@ -1437,6 +1538,25 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         for idx, item in enumerate(news[:5], 1):
             lines.append(self._format_news_catalyst_line(idx, item, language=language))
         return "\n".join(lines)
+
+    @staticmethod
+    def _news_freshness_guard(review_date: str, language: str) -> str:
+        """新闻时效约束：禁止把历史新闻外推成当日催化。"""
+        date_text = str(review_date or "").strip()
+        if language == "en":
+            anchor = f"the review date ({date_text})" if date_text else "the review date"
+            return (
+                f"\n\n> Freshness rule: every item above carries its publish time. "
+                f"Items dated before {anchor} are historical: cite the original date and state "
+                "that the market has already digested them; never present them as today's catalyst. "
+                "Items with unknown publish time are background only."
+            )
+        anchor = f"复盘日（{date_text}）" if date_text else "复盘日"
+        return (
+            f"\n\n> 时效约束：上面每条新闻都带发布时间。发布时间早于{anchor}的条目属于历史信息，"
+            "引用时必须写明原始日期，并说明其对盘面的影响已被消化，不得当作今日新增催化；"
+            "发布时间未知的条目只能作为背景，不得作为当日催化。"
+        )
 
     @staticmethod
     def _get_news_field(item: Any, field: str) -> str:
@@ -1687,6 +1807,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             source = self._compact_news_text(self._get_news_field(n, "source"), limit=60)
             published_date = self._compact_news_text(self._get_news_field(n, "published_date"), limit=30)
             url = self._compact_news_text(self._get_news_field(n, "url"), limit=180)
+            if not published_date:
+                published_date = "date unknown" if review_language == "en" else "日期未知"
             meta_parts = [part for part in (source, published_date) if part]
             meta = f" ({' / '.join(meta_parts)})" if meta_parts else ""
             url_line = f"\n   URL: {url}" if url else ""
@@ -1696,12 +1818,29 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         stats_block = ""
         sector_block = ""
         data_limits_block = ""
+        has_breadth, has_limit, has_turnover = self._market_stats_presence(overview)
         if review_language == "en":
             if self.profile.has_market_stats:
+                breadth_line = (
+                    f"Advancers: {overview.up_count} | Decliners: {overview.down_count} | "
+                    f"Flat: {overview.flat_count}"
+                    if has_breadth
+                    else "Advancers / Decliners / Flat: data unavailable (breadth API error)"
+                )
+                limit_line = (
+                    f"Limit-up: {overview.limit_up_count} | Limit-down: {overview.limit_down_count}"
+                    if has_limit
+                    else "Limit-up / Limit-down: data unavailable"
+                )
+                turnover_line = (
+                    f"Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"
+                    if has_turnover
+                    else "Turnover: data unavailable"
+                )
                 stats_block = f"""## Market Breadth
-- Advancers: {overview.up_count} | Decliners: {overview.down_count} | Flat: {overview.flat_count}
-- Limit-up: {overview.limit_up_count} | Limit-down: {overview.limit_down_count}
-- Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"""
+- {breadth_line}
+- {limit_line}
+- {turnover_line}"""
 
             if self.profile.has_sector_rankings:
                 sector_block = f"""## Sector / Theme Performance
@@ -1721,10 +1860,26 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 data_limits_block = "## Data Limits\n" + "\n".join(data_limit_lines)
         else:
             if self.profile.has_market_stats:
+                breadth_line = (
+                    f"上涨: {overview.up_count} 家 | 下跌: {overview.down_count} 家 | "
+                    f"平盘: {overview.flat_count} 家"
+                    if has_breadth
+                    else "上涨/下跌/平盘: 数据暂不可用（涨跌家数接口异常）"
+                )
+                limit_line = (
+                    f"涨停: {overview.limit_up_count} 家 | 跌停: {overview.limit_down_count} 家"
+                    if has_limit
+                    else "涨停/跌停: 数据暂不可用"
+                )
+                turnover_line = (
+                    f"两市成交额: {overview.total_amount:.0f} 亿元"
+                    if has_turnover
+                    else "两市成交额: 数据暂不可用"
+                )
                 stats_block = f"""## 市场概况
-- 上涨: {overview.up_count} 家 | 下跌: {overview.down_count} 家 | 平盘: {overview.flat_count} 家
-- 涨停: {overview.limit_up_count} 家 | 跌停: {overview.limit_down_count} 家
-- 两市成交额: {overview.total_amount:.0f} 亿元"""
+- {breadth_line}
+- {limit_line}
+- {turnover_line}"""
 
             if self.profile.has_sector_rankings:
                 sector_block = f"""## 板块表现
@@ -1752,8 +1907,9 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 if not indices_text
                 else ""
             )
-            indices_placeholder = indices_text if indices_text else "No index data (API error)"
+            indices_placeholder = indices_text if indices_text else "Data unavailable (index quote API error)"
             news_placeholder = news_text if news_text else "No relevant news"
+            news_placeholder += self._news_freshness_guard(overview.date, review_language)
             data_boundary_requirement = (
                 "- Respect Data Limits: do not invent or over-interpret unsupported breadth, fund-flow, turnover, participation, or sector-ranking data.\n"
                 if data_limits_block
@@ -1765,8 +1921,9 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 else "2-3 sentences summarizing overall market tone, index moves, and available news context."
             )
         else:
-            indices_placeholder = indices_text if indices_text else "暂无指数数据（接口异常）"
+            indices_placeholder = indices_text if indices_text else "数据暂不可用（指数行情接口异常）"
             news_placeholder = news_text if news_text else "暂无相关新闻"
+            news_placeholder += self._news_freshness_guard(overview.date, review_language)
             data_boundary_requirement = (
                 "- 严格遵守数据边界：未提供涨跌家数、资金流、成交额汇总或板块榜时，不要编造或过度解读。\n"
                 if data_limits_block
@@ -1899,7 +2056,13 @@ Output the report content directly, no extra commentary.
 请直接输出复盘报告内容，不要输出其他说明文字。
 """
     
-    def _generate_template_review(self, overview: MarketOverview, news: List) -> str:
+    def _generate_template_review(
+        self,
+        overview: MarketOverview,
+        news: List,
+        *,
+        external_line: str = "",
+    ) -> str:
         """使用模板生成复盘报告（无大模型时的备选方案）"""
         template_language = self._get_template_review_language()
         mood_code = self.profile.mood_index_code
@@ -2006,6 +2169,9 @@ Market conditions can change quickly. The data above is for reference only and d
                 else "- 当前以主要指数与可用新闻线索评估整体风险状态。"
             )
         )
+        external_block = external_line
+        if external_block:
+            market_summary_block = f"{market_summary_block}\n{external_block}"
         sector_section = (
             f"""
 ### 三、板块主线

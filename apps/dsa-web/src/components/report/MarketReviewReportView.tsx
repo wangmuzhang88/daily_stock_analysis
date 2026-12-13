@@ -8,12 +8,16 @@ import type {
   MarketReviewPayload,
   MarketReviewPayloadSection,
   ReportLanguage,
+  RetailSentimentEtfItem,
+  RetailSentimentPayload,
 } from '../../types/analysis';
 import { markdownToPlainText } from '../../utils/markdown';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 import { Card } from '../common';
 import { Tooltip } from '../common/Tooltip';
 import { ReportMarkdownBody } from './ReportMarkdownBody';
+import { PriorAnalysisEvaluationCard } from './PriorAnalysisEvaluationCard';
+import { SectorFundFlowCard } from './SectorFundFlowCard';
 import { ShareImageButton } from './ShareImageButton';
 
 interface MarketReviewReportViewProps {
@@ -261,6 +265,15 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   reviewSummary: string;
   noReviewSummary: string;
   noSentimentScore: string;
+  retailSentimentTitle: string;
+  retailSentimentAttention: string;
+  retailSentimentExtremity: string;
+  retailSentimentBuy: string;
+  retailSentimentSell: string;
+  retailSentimentRatio: string;
+  retailSentimentEtf: string;
+  retailSentimentSource: string;
+  retailSentimentLevels: Record<string, { label: string; advice: string }>;
   rotationAndFunds: string;
   noRotationView: string;
   riskAndWatch: string;
@@ -284,6 +297,21 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     reviewSummary: '复盘摘要',
     noReviewSummary: '暂无摘要',
     noSentimentScore: '暂无评分',
+    retailSentimentTitle: '散户情绪指数',
+    retailSentimentAttention: '关注度',
+    retailSentimentExtremity: '极端度',
+    retailSentimentBuy: '买入指数',
+    retailSentimentSell: '卖出指数',
+    retailSentimentRatio: '买卖比',
+    retailSentimentEtf: 'ETF 分项',
+    retailSentimentSource: '数据来源',
+    retailSentimentLevels: {
+      extreme_fear: { label: '极度悲观', advice: '情绪极度悲观，通常对应恐慌抛售区，可关注分批左侧机会，但不抢反弹。' },
+      fear: { label: '悲观', advice: '情绪偏冷，等待企稳信号后分批布局，避免一次性重仓。' },
+      neutral: { label: '中性', advice: '情绪中性，跟随量价与主线强弱操作，不做情绪博弈。' },
+      greedy: { label: '乐观', advice: '情绪偏热，注意兑现节奏，不追高。' },
+      extreme_greed: { label: '极度乐观', advice: '情绪过热，防范情绪顶与高位分歧，优先降低仓位与杠杆。' },
+    },
     rotationAndFunds: '轮动与资金',
     noRotationView: '暂无轮动观点',
     riskAndWatch: '风险与观察',
@@ -307,6 +335,21 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     reviewSummary: 'Review Summary',
     noReviewSummary: 'No review summary yet',
     noSentimentScore: 'No score yet',
+    retailSentimentTitle: 'Retail Sentiment Index',
+    retailSentimentAttention: 'Attention',
+    retailSentimentExtremity: 'Extremity',
+    retailSentimentBuy: 'Buy index',
+    retailSentimentSell: 'Sell index',
+    retailSentimentRatio: 'Buy/Sell',
+    retailSentimentEtf: 'ETF breakdown',
+    retailSentimentSource: 'Source',
+    retailSentimentLevels: {
+      extreme_fear: { label: 'Extreme fear', advice: 'Crowd sentiment is washed out; watch for staged entries but do not front-run a bounce.' },
+      fear: { label: 'Fear', advice: 'Sentiment is cold; wait for stabilization and scale in gradually.' },
+      neutral: { label: 'Neutral', advice: 'Sentiment is balanced; follow price action and leading themes instead of betting on mood.' },
+      greedy: { label: 'Greed', advice: 'Sentiment is warm; take profits into strength and avoid chasing.' },
+      extreme_greed: { label: 'Extreme greed', advice: 'Sentiment is overheated; guard against a sentiment top and cut leverage.' },
+    },
     rotationAndFunds: 'Rotation & Funds',
     noRotationView: 'No rotation view yet',
     riskAndWatch: 'Risks & Watchlist',
@@ -330,6 +373,21 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     reviewSummary: '리뷰 요약',
     noReviewSummary: '요약 없음',
     noSentimentScore: '점수 없음',
+    retailSentimentTitle: '개인 투자자 심리 지수',
+    retailSentimentAttention: '관심도',
+    retailSentimentExtremity: '극단성',
+    retailSentimentBuy: '매수 지수',
+    retailSentimentSell: '매도 지수',
+    retailSentimentRatio: '매수/매도',
+    retailSentimentEtf: 'ETF 구성',
+    retailSentimentSource: '데이터 출처',
+    retailSentimentLevels: {
+      extreme_fear: { label: '극도 비관', advice: '심리가 극도로 위축된 구간으로, 분할 매수 관점에서 관찰하되 반등을 앞서 매수하지 않습니다.' },
+      fear: { label: '비관', advice: '심리가 차가운 구간으로, 안정 신호를 확인한 뒤 분할 접근합니다.' },
+      neutral: { label: '중립', advice: '심리가 중립이므로 가격과 주도 테마 흐름을 따릅니다.' },
+      greedy: { label: '낙관', advice: '심리가 과열되는 구간으로, 이익 실현 속도를 조절하고 추격 매수를 피합니다.' },
+      extreme_greed: { label: '극도 낙관', advice: '심리가 과열된 구간으로, 심리 고점과 레버리지 축소를 우선합니다.' },
+    },
     rotationAndFunds: '순환과 자금',
     noRotationView: '순환 관점 없음',
     riskAndWatch: '리스크와 관찰',
@@ -360,6 +418,109 @@ const formatRankingChange = (value: unknown): string => {
   return `${sign}${numeric.toFixed(2)}%`;
 };
 
+const SENTIMENT_LEVEL_KEYS = ['extreme_fear', 'fear', 'neutral', 'greedy', 'extreme_greed'] as const;
+
+const SENTIMENT_SEGMENT_CLASS: Record<string, string> = {
+  extreme_fear: 'bg-primary/15',
+  fear: 'bg-primary/30',
+  neutral: 'bg-primary/45',
+  greedy: 'bg-primary/65',
+  extreme_greed: 'bg-primary/85',
+};
+
+const SENTIMENT_LEVEL_CLASS: Record<string, string> = {
+  extreme_fear: 'bg-danger/10 text-danger',
+  fear: 'bg-warning/10 text-warning',
+  neutral: 'bg-muted-text/10 text-muted-text',
+  greedy: 'bg-primary/10 text-primary',
+  extreme_greed: 'bg-danger/10 text-danger',
+};
+
+type RawRecord = Record<string, unknown>;
+
+const asRawRecord = (value: unknown): RawRecord | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as RawRecord : null;
+
+const pickSentimentText = (source: RawRecord, ...keys: string[]): string | undefined => {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+};
+
+const pickSentimentNumber = (source: RawRecord, ...keys: string[]): number | null => {
+  for (const key of keys) {
+    const value = coerceFiniteNumber(source[key]);
+    if (value !== null) {
+      return value;
+    }
+  }
+  return null;
+};
+
+const normalizeRetailSentiment = (raw: RawRecord): RetailSentimentPayload => {
+  const components = asRawRecord(raw.components) ?? {};
+  const etfItems = Array.isArray(raw.etfItems) ? raw.etfItems : Array.isArray(raw.etf_items) ? raw.etf_items : [];
+  const warnings = Array.isArray(raw.warnings) ? raw.warnings : [];
+
+  const toEtfItem = (value: unknown): RetailSentimentEtfItem | null => {
+    const item = asRawRecord(value);
+    if (!item || typeof item.code !== 'string' || !item.code) {
+      return null;
+    }
+    return {
+      code: item.code,
+      name: typeof item.name === 'string' ? item.name : undefined,
+      changePct: pickSentimentNumber(item, 'changePct', 'change_pct'),
+      status: typeof item.status === 'string' ? item.status : undefined,
+    };
+  };
+
+  return {
+    status: typeof raw.status === 'string' ? raw.status : undefined,
+    index: pickSentimentNumber(raw, 'index'),
+    levelCode: pickSentimentText(raw, 'levelCode', 'level_code'),
+    levelLabel: pickSentimentText(raw, 'levelLabel', 'level_label'),
+    adviceCode: pickSentimentText(raw, 'adviceCode', 'advice_code'),
+    adviceLabel: pickSentimentText(raw, 'adviceLabel', 'advice_label'),
+    attentionScore: pickSentimentNumber(raw, 'attentionScore', 'attention_score'),
+    extremityScore: pickSentimentNumber(raw, 'extremityScore', 'extremity_score'),
+    buyIndex: pickSentimentNumber(raw, 'buyIndex', 'buy_index'),
+    sellIndex: pickSentimentNumber(raw, 'sellIndex', 'sell_index'),
+    buySellRatio: pickSentimentNumber(raw, 'buySellRatio', 'buy_sell_ratio'),
+    components: {
+      hotChangeMean: pickSentimentNumber(components, 'hotChangeMean', 'hot_change_mean'),
+      hotUpRatio: pickSentimentNumber(components, 'hotUpRatio', 'hot_up_ratio'),
+      hotStockCount: pickSentimentNumber(components, 'hotStockCount', 'hot_stock_count'),
+    },
+    etfItems: etfItems
+      .map(toEtfItem)
+      .filter((item): item is RetailSentimentEtfItem => item !== null),
+    source: pickSentimentText(raw, 'source'),
+    asOf: pickSentimentText(raw, 'asOf', 'as_of'),
+    warnings: warnings.filter((item): item is string => typeof item === 'string' && item.trim().length > 0),
+  };
+};
+
+const resolveRetailSentiment = (payload?: MarketReviewPayload | null): RetailSentimentPayload | null => {
+  if (!payload) {
+    return null;
+  }
+
+  const scoped = payload.markets?.cn ?? payload.markets?.CN ?? payload;
+  const raw = asRawRecord(scoped.retailSentimentIndex)
+    ?? asRawRecord((scoped as RawRecord).retail_sentiment_index);
+  if (!raw) {
+    return null;
+  }
+
+  const normalized = normalizeRetailSentiment(raw);
+  return normalized.index === null ? null : normalized;
+};
+
 export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   report,
   recordId,
@@ -379,6 +540,7 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   const summary = report?.summary;
   const meta = report?.meta;
   const contextPayload = report?.details?.contextSnapshot?.marketReviewPayload;
+  const contextSnapshot = report?.details?.contextSnapshot;
   const marketReviewPayload = providedPayload ?? (isMarketReviewPayload(contextPayload) ? contextPayload : null);
   const loadedContent = loadedMarkdown && loadedMarkdown.recordId === recordId ? loadedMarkdown.content : '';
   const content = providedContent ?? marketReviewPayload?.markdownReport ?? loadedContent;
@@ -402,6 +564,27 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
     [marketReviewPayload],
   );
   const showStructuredMarketTitles = Boolean(marketReviewPayload?.markets);
+  const retailSentiment = useMemo(
+    () => resolveRetailSentiment(marketReviewPayload),
+    [marketReviewPayload],
+  );
+  const retailSentimentView = useMemo(() => {
+    if (!retailSentiment) {
+      return null;
+    }
+    const levelKey = retailSentiment.levelCode && marketReviewText.retailSentimentLevels[retailSentiment.levelCode]
+      ? retailSentiment.levelCode
+      : 'neutral';
+    const levelText = marketReviewText.retailSentimentLevels[levelKey];
+    return {
+      levelKey,
+      levelLabel: levelText?.label ?? retailSentiment.levelLabel ?? levelKey,
+      advice: levelText?.advice ?? retailSentiment.adviceLabel ?? '',
+    };
+  }, [marketReviewText, retailSentiment]);
+  const sectorFundFlowPayload = marketReviewPayload?.markets?.cn
+    ?? marketReviewPayload?.markets?.CN
+    ?? marketReviewPayload;
   const canOpenRunFlow = recordId !== undefined && onOpenRunFlow;
 
   useEffect(() => {
@@ -707,6 +890,134 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
           </div>
         </Card>
       ) : null}
+
+      {retailSentiment && retailSentimentView ? (
+        <div data-testid="retail-sentiment-card">
+          <Card variant="bordered" padding="md" className="home-panel-card text-left">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                  <Gauge className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <h3 className="text-base font-semibold text-foreground">{marketReviewText.retailSentimentTitle}</h3>
+                <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${SENTIMENT_LEVEL_CLASS[retailSentimentView.levelKey] ?? SENTIMENT_LEVEL_CLASS.neutral}`}>
+                  {retailSentimentView.levelLabel}
+                </span>
+              </div>
+              {retailSentiment.asOf || retailSentiment.source ? (
+                <span className="text-xs text-muted-text">
+                  {[
+                    retailSentiment.asOf ? new Date(retailSentiment.asOf).toLocaleString() : '',
+                    retailSentiment.source
+                      ? `${marketReviewText.retailSentimentSource}: ${retailSentiment.source}`
+                      : '',
+                  ].filter(Boolean).join(' · ')}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex flex-col gap-4 md:flex-row md:items-end">
+              <div className="md:w-56">
+                <p className="flex items-end gap-1">
+                  <span className="text-4xl font-bold leading-none text-foreground">
+                    {(retailSentiment.index ?? 0).toFixed(1)}
+                  </span>
+                  <span className="pb-1 text-xs text-secondary-text">/100</span>
+                </p>
+                <p className="mt-2 text-xs text-secondary-text">
+                  {marketReviewText.retailSentimentAttention} {formatMarketCount(retailSentiment.attentionScore)}
+                  {' · '}
+                  {marketReviewText.retailSentimentExtremity} {formatMarketCount(retailSentiment.extremityScore)}
+                </p>
+              </div>
+              <div className="flex-1">
+                <div className="flex h-2.5 w-full overflow-hidden rounded-full">
+                  {SENTIMENT_LEVEL_KEYS.map((key) => (
+                    <span
+                      key={key}
+                      className={`h-full flex-1 ${SENTIMENT_SEGMENT_CLASS[key] ?? SENTIMENT_SEGMENT_CLASS.neutral}`}
+                    />
+                  ))}
+                </div>
+                <div className="relative mt-1 h-4">
+                  <span
+                    className="absolute top-0 -translate-x-1/2 text-[10px] text-foreground"
+                    style={{ left: `${Math.min(100, Math.max(0, retailSentiment.index ?? 0))}%` }}
+                    aria-hidden="true"
+                  >
+                    ▲
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1 text-center text-[11px] text-muted-text">
+                  {SENTIMENT_LEVEL_KEYS.map((key) => (
+                    <span key={key} className={key === retailSentimentView.levelKey ? 'font-semibold text-foreground' : ''}>
+                      {marketReviewText.retailSentimentLevels[key]?.label ?? key}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 gap-2 text-sm md:grid-cols-3">
+              <div className="rounded-lg border border-subtle p-3">
+                <p className="label-uppercase">{marketReviewText.retailSentimentBuy}</p>
+                <p className="mt-1 font-semibold text-foreground">{formatMarketCount(retailSentiment.buyIndex)}</p>
+              </div>
+              <div className="rounded-lg border border-subtle p-3">
+                <p className="label-uppercase">{marketReviewText.retailSentimentSell}</p>
+                <p className="mt-1 font-semibold text-foreground">{formatMarketCount(retailSentiment.sellIndex)}</p>
+              </div>
+              <div className="rounded-lg border border-subtle p-3">
+                <p className="label-uppercase">{marketReviewText.retailSentimentRatio}</p>
+                <p className="mt-1 font-semibold text-foreground">
+                  {retailSentiment.buySellRatio === null || retailSentiment.buySellRatio === undefined
+                    ? '-'
+                    : retailSentiment.buySellRatio.toFixed(2)}
+                </p>
+              </div>
+            </div>
+
+            {retailSentimentView.advice ? (
+              <p className="mt-3 rounded-lg bg-primary/5 px-3 py-2 text-sm leading-6 text-foreground">
+                {retailSentimentView.advice}
+              </p>
+            ) : null}
+
+            {retailSentiment.etfItems && retailSentiment.etfItems.length > 0 ? (
+              <div className="mt-4">
+                <p className="label-uppercase">{marketReviewText.retailSentimentEtf}</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {retailSentiment.etfItems.map((item) => (
+                    <span
+                      key={item.code}
+                      className="inline-flex items-center gap-2 rounded-lg border border-subtle px-2.5 py-1 text-xs text-secondary-text"
+                    >
+                      <span className="font-medium text-foreground">{item.name || item.code}</span>
+                      <span className="font-mono">
+                        {item.status === 'ok' ? formatMarketPercent(item.changePct) : '-'}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {retailSentiment.warnings && retailSentiment.warnings.length > 0 ? (
+              <p className="mt-3 text-xs text-warning">{retailSentiment.warnings.join(' · ')}</p>
+            ) : null}
+          </Card>
+        </div>
+      ) : null}
+
+      {sectorFundFlowPayload ? (
+        <SectorFundFlowCard payload={sectorFundFlowPayload} language={normalizedReportLanguage} />
+      ) : null}
+
+      <PriorAnalysisEvaluationCard
+        evaluation={contextSnapshot?.prevEvaluation}
+        recentEvaluations={contextSnapshot?.recentEvaluations}
+        language={normalizedReportLanguage}
+      />
 
       {isLoading ? (
         <Card variant="bordered" padding="md" className="home-panel-card text-left">

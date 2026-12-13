@@ -561,7 +561,6 @@ class TestStrategyRouter(unittest.TestCase):
         result = router.select_strategies(ctx, max_count=2)
         self.assertEqual(len(result), 2)
 
-    @patch("src.agent.skills.router.StrategyRouter._get_routing_mode", return_value="manual")
     @patch(
         "src.agent.skills.router.StrategyRouter._get_available_skills",
         return_value=[
@@ -570,14 +569,13 @@ class TestStrategyRouter(unittest.TestCase):
         ],
     )
     @patch("src.config.get_config", return_value=SimpleNamespace(agent_skills=["chan_theory", "wave_theory"]))
-    def test_manual_mode_uses_configured_agent_skills(self, _mock_config, _mock_available, _mock):
+    def test_configured_agent_skills_are_used(self, _mock_config, _mock_available):
         from src.agent.strategies.router import StrategyRouter
         router = StrategyRouter()
         ctx = AgentContext()
         result = router.select_strategies(ctx)
         self.assertEqual(result, ["chan_theory", "wave_theory"])
 
-    @patch("src.agent.skills.router.StrategyRouter._get_routing_mode", return_value="manual")
     @patch(
         "src.agent.skills.router.StrategyRouter._get_available_skills",
         return_value=[
@@ -586,7 +584,7 @@ class TestStrategyRouter(unittest.TestCase):
         ],
     )
     @patch("src.config.get_config", return_value=SimpleNamespace(agent_skills=[]))
-    def test_manual_mode_falls_back_to_defaults_when_no_skills_configured(self, _mock_config, _mock_available, _mock):
+    def test_falls_back_to_defaults_when_no_skills_configured(self, _mock_config, _mock_available):
         from src.agent.strategies.router import StrategyRouter, _DEFAULT_STRATEGIES
         router = StrategyRouter()
         ctx = AgentContext()
@@ -1145,7 +1143,7 @@ class TestOrchestratorModes(unittest.TestCase):
         ctx.meta["skills_requested"] = [
             "bull_trend",
             "hot_theme",
-            "fund_flow",
+            "bottom_volume",
             "chan_theory",
         ]
 
@@ -1153,7 +1151,7 @@ class TestOrchestratorModes(unittest.TestCase):
 
         self.assertEqual(
             [agent.skill_id for agent in agents],
-            ["bull_trend", "hot_theme", "fund_flow", "chan_theory"],
+            ["bull_trend", "hot_theme", "bottom_volume", "chan_theory"],
         )
 
     def test_build_context_keeps_market_phase_context_in_meta_not_data(self):

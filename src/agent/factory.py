@@ -114,28 +114,17 @@ def _normalize_skill_ids(
     *,
     available_skill_ids: set[str],
 ) -> tuple[List[str], List[str]]:
-    """Return validated skill ids plus unknown ids, preserving input order."""
-    normalized: List[str] = []
-    unknown: List[str] = []
+    """Return validated skill ids plus unknown ids, preserving input order.
 
-    for skill_id in skill_ids or []:
-        if not isinstance(skill_id, str):
-            continue
-        cleaned = skill_id.strip()
-        if not cleaned:
-            continue
-        if cleaned == "all":
-            if "all" not in normalized:
-                normalized.append("all")
-            continue
-        if cleaned in available_skill_ids:
-            if cleaned not in normalized:
-                normalized.append(cleaned)
-            continue
-        if cleaned not in unknown:
-            unknown.append(cleaned)
+    The ``all`` alias is expanded by :func:`expand_skill_selection`, which is
+    the only place that understands it.
+    """
+    from src.agent.skills.defaults import expand_skill_selection
 
-    return normalized, unknown
+    return expand_skill_selection(
+        skill_ids,
+        available_skill_ids=sorted(available_skill_ids),
+    )
 
 
 def normalize_requested_skill_ids(config, skill_ids: List[str]) -> List[str]:
@@ -157,43 +146,24 @@ def normalize_requested_skill_ids(config, skill_ids: List[str]) -> List[str]:
 
 def _resolve_selected_skill_ids(
     *,
+    config,
+    skill_catalog: List[object],
     requested_skills: Optional[List[str]],
-    configured_skills: Optional[List[str]],
-    default_skills: List[str],
-    available_skill_ids: set[str],
 ) -> tuple[List[str], bool]:
-    """Resolve active skill ids and whether they came from a valid explicit selection."""
-    selection_source = None
-    raw_skill_ids = None
-    if requested_skills is not None:
-        selection_source = "request"
-        raw_skill_ids = requested_skills
-    elif configured_skills is not None:
-        selection_source = "config"
-        raw_skill_ids = configured_skills
-    else:
-        return list(default_skills), False
+    """Resolve active skill ids through the shared resolver.
 
-    selected_skill_ids, unknown_skill_ids = _normalize_skill_ids(
-        raw_skill_ids,
-        available_skill_ids=available_skill_ids,
+    The boolean reports whether the ids came from a valid explicit request or
+    from ``AGENT_SKILLS`` (as opposed to a default tier).
+    """
+    from src.agent.skills.defaults import resolve_active_skill_selection
+
+    selected_skill_ids, source = resolve_active_skill_selection(
+        config,
+        skill_catalog,
+        requested=requested_skills,
+        include_router_defaults=False,
     )
-    if unknown_skill_ids:
-        logger.warning(
-            "[AgentFactory] Ignoring unknown %s skill ids: %s",
-            selection_source,
-            unknown_skill_ids,
-        )
-    if selected_skill_ids:
-        return selected_skill_ids, True
-
-    if raw_skill_ids:
-        logger.warning(
-            "[AgentFactory] No valid %s skills remain after validation; falling back to default skills: %s",
-            selection_source,
-            default_skills,
-        )
-    return list(default_skills), False
+    return selected_skill_ids, source in {"request", "config"}
 
 
 def _should_use_legacy_default_prompt(
@@ -500,30 +470,16 @@ def resolve_skill_prompt_state(config=None, skills: Optional[List[str]] = None) 
         config = get_config()
 
     from src.agent.skills.defaults import (
-        get_default_active_skill_ids,
         get_default_technical_skill_policy,
         get_default_trading_skill_policy,
     )
 
     skill_manager = get_skill_manager(config)
     skill_catalog = list(skill_manager.list_skills())
-    available_skill_ids = {
-        str(getattr(skill, "name", "")).strip()
-        for skill in skill_catalog
-        if str(getattr(skill, "name", "")).strip()
-    }
-    configured_skills = getattr(config, "agent_skills", None)
-    if configured_skills == []:
-        configured_skills = None
-    default_skills = get_default_active_skill_ids(
-        skill_catalog,
-        available_skill_ids=available_skill_ids or None,
-    )
     skills_to_activate, explicit_skill_selection = _resolve_selected_skill_ids(
+        config=config,
+        skill_catalog=skill_catalog,
         requested_skills=skills,
-        configured_skills=configured_skills,
-        default_skills=default_skills,
-        available_skill_ids=available_skill_ids,
     )
 
     use_legacy_default_prompt = _should_use_legacy_default_prompt(

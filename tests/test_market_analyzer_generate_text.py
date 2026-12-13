@@ -4248,6 +4248,70 @@ Sector text.
         assert "#### 行业板块领跌 Top 5" in result
         assert "| 1 | 煤炭 | -1.12% |" in result
 
+    def test_review_prompt_marks_missing_market_stats_as_unavailable(self):
+        from src.market_analyzer import MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="复盘结果")
+
+        prompt = ma._build_review_prompt(MarketOverview(date="2026-12-07"), [])
+
+        assert "## 市场概况" in prompt
+        assert "上涨/下跌/平盘: 数据暂不可用（涨跌家数接口异常）" in prompt
+        assert "涨停/跌停: 数据暂不可用" in prompt
+        assert "两市成交额: 数据暂不可用" in prompt
+        assert "数据暂不可用（指数行情接口异常）" in prompt
+
+    def test_review_prompt_marks_missing_market_stats_as_unavailable_in_english(self):
+        from src.market_analyzer import MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.config.report_language = "en"
+
+        prompt = ma._build_review_prompt(MarketOverview(date="2026-12-07"), [])
+
+        assert "Advancers / Decliners / Flat: data unavailable (breadth API error)" in prompt
+        assert "Turnover: data unavailable" in prompt
+        assert "Data unavailable (index quote API error)" in prompt
+
+    def test_market_review_keeps_basic_snapshot_when_quotes_and_stats_fail(self):
+        from src.market_analyzer import MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(date="2026-12-07")
+        review = """## 2026-12-07 大盘复盘
+
+### 一、盘面总览
+正文。
+
+### 二、指数结构
+指数。
+"""
+
+        result = ma._inject_data_into_review(review, overview)
+
+        assert "> 涨跌家数、涨跌停与两市成交额数据暂不可用（数据源异常）。" in result
+        assert "> 指数行情数据暂不可用（数据源异常）" in result
+        assert "### 一、盘面总览" in result
+        assert "### 二、指数结构" in result
+
+    def test_stats_block_marks_only_missing_fields(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(
+            date="2026-12-07",
+            indices=[MarketIndex(code="000001", name="上证指数", current=3200.0, change_pct=0.5)],
+            up_count=2000,
+            down_count=2500,
+            flat_count=100,
+        )
+
+        result = ma._build_stats_block(overview)
+
+        assert "| 上涨/下跌/平盘 | 2000 / 2500 / 100 |" in result
+        assert "| 涨停/跌停 | 数据暂不可用 | - |" in result
+        assert "| 两市成交额 | 数据暂不可用 | - |" in result
+
     @pytest.mark.parametrize(
         ("region", "profile_name", "index_code", "index_name", "report_title"),
         [

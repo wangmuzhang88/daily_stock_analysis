@@ -175,6 +175,20 @@ def normalize_tickflow_kline_adjust(value: Optional[str]) -> str:
     return "none"
 
 
+def normalize_sector_flow_fallback_source(value: Optional[str]) -> str:
+    """Normalize the sector fund-flow fallback source (``ths`` / ``none``)."""
+    normalized = (value or "ths").strip().lower()
+    if normalized in {"none", "off", "disabled", "0", "false", "no"}:
+        return "none"
+    if normalized in {"ths", "tonghuashun", "10jqka"}:
+        return "ths"
+    logger.warning(
+        "Invalid SECTOR_FLOW_FALLBACK_SOURCE=%r; falling back to ths",
+        value,
+    )
+    return "ths"
+
+
 def parse_prompt_cache_diagnostics_level(value: Optional[str]) -> str:
     """Parse prompt-cache diagnostics level with a conservative fallback."""
     normalized = (value or "off").strip().lower()
@@ -1101,6 +1115,32 @@ class Config:
     social_sentiment_api_key: Optional[str] = None
     social_sentiment_api_url: str = "https://api.adanos.org"
 
+    # === 散户情绪指数（A 股，人气榜口径，默认关闭） ===
+    retail_sentiment_enabled: bool = False
+    # 文本分量：规则版四维打分，结果挂在 retail_sentiment_index.text_component
+    retail_sentiment_text_enabled: bool = False
+    retail_sentiment_text_weight: float = 0.2
+
+    # === 板块资金动向（A 股，东方财富板块资金流，默认关闭） ===
+    sector_flow_enabled: bool = False
+    sector_flow_top_n: int = 10
+    sector_flow_watchlist: Optional[str] = None
+    # 东财接口不可用时的降级数据源：ths=同花顺板块资金排行（大单口径、无分时曲线），none=不降级
+    sector_flow_fallback_source: str = "ths"
+
+    # === last30days-cn 社媒舆情（A 股，本地子进程调用，默认关闭） ===
+    last30days_social_enabled: bool = False
+    last30days_social_python: Optional[str] = None
+    last30days_social_skill_dir: Optional[str] = None
+    last30days_social_timeout_seconds: float = 90.0
+
+    # === 通达信 MCP 资讯补充（A 股 / 港股，默认关闭） ===
+    tdx_api_key: Optional[str] = None
+    tdx_mcp_url: str = "https://txmcp.tdx.com.cn:3001/traemcp"
+    tdx_intel_enabled: bool = False
+    tdx_intel_timeout_seconds: float = 20.0
+    tdx_intel_max_items: int = 5
+
     # === 新闻与分析筛选配置 ===
     news_max_age_days: int = 3   # 新闻最大时效（天）
     news_strategy_profile: str = "short"  # 新闻窗口策略档位：ultra_short/short/medium/long
@@ -2019,6 +2059,51 @@ class Config:
             ),
             social_sentiment_api_key=os.getenv('SOCIAL_SENTIMENT_API_KEY') or None,
             social_sentiment_api_url=os.getenv('SOCIAL_SENTIMENT_API_URL', 'https://api.adanos.org').rstrip('/'),
+            retail_sentiment_enabled=parse_env_bool(
+                os.getenv('RETAIL_SENTIMENT_ENABLED'), default=False
+            ),
+            retail_sentiment_text_enabled=parse_env_bool(
+                os.getenv('RETAIL_SENTIMENT_TEXT_ENABLED'), default=False
+            ),
+            retail_sentiment_text_weight=parse_env_float(
+                os.getenv('RETAIL_SENTIMENT_TEXT_WEIGHT'),
+                default=0.2,
+                field_name='RETAIL_SENTIMENT_TEXT_WEIGHT',
+                minimum=0.0,
+                maximum=0.3,
+            ),
+            sector_flow_enabled=parse_env_bool(
+                os.getenv('SECTOR_FLOW_ENABLED'), default=False
+            ),
+            sector_flow_top_n=parse_env_int(
+                os.getenv('SECTOR_FLOW_TOP_N'), 10, field_name='SECTOR_FLOW_TOP_N', minimum=1
+            ),
+            sector_flow_watchlist=os.getenv('SECTOR_FLOW_WATCHLIST') or None,
+            sector_flow_fallback_source=normalize_sector_flow_fallback_source(
+                os.getenv('SECTOR_FLOW_FALLBACK_SOURCE')
+            ),
+            last30days_social_enabled=parse_env_bool(
+                os.getenv('LAST30DAYS_SOCIAL_ENABLED'), default=False
+            ),
+            last30days_social_python=os.getenv('LAST30DAYS_SOCIAL_PYTHON') or None,
+            last30days_social_skill_dir=os.getenv('LAST30DAYS_SOCIAL_SKILL_DIR') or None,
+            last30days_social_timeout_seconds=parse_env_float(
+                os.getenv('LAST30DAYS_SOCIAL_TIMEOUT'), 90.0,
+                field_name='LAST30DAYS_SOCIAL_TIMEOUT', minimum=10.0,
+            ),
+            tdx_api_key=os.getenv('TDX_API_KEY') or None,
+            tdx_mcp_url=os.getenv('TDX_MCP_URL', 'https://txmcp.tdx.com.cn:3001/traemcp').strip(),
+            tdx_intel_enabled=parse_env_bool(
+                os.getenv('TDX_INTEL_ENABLED'), default=False
+            ),
+            tdx_intel_timeout_seconds=parse_env_float(
+                os.getenv('TDX_INTEL_TIMEOUT_SECONDS'), 20.0,
+                field_name='TDX_INTEL_TIMEOUT_SECONDS', minimum=1.0,
+            ),
+            tdx_intel_max_items=parse_env_int(
+                os.getenv('TDX_INTEL_MAX_ITEMS'), 5,
+                field_name='TDX_INTEL_MAX_ITEMS', minimum=1, maximum=20,
+            ),
             news_max_age_days=parse_env_int(os.getenv('NEWS_MAX_AGE_DAYS'), 3, field_name='NEWS_MAX_AGE_DAYS', minimum=1),
             news_strategy_profile=cls._parse_news_strategy_profile(
                 os.getenv('NEWS_STRATEGY_PROFILE', 'short')

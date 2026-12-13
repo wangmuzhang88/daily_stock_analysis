@@ -1,0 +1,54 @@
+# Retail Sentiment Index Strategy / 散户情绪指数
+# Reads the injected `retail_sentiment_index` context line (A-share hot-list based) as a contrarian hint.
+
+name: retail_sentiment
+display_name: 散户情绪指数
+description: 基于 A 股人气榜热度与情绪极端度构造的 0-100 散户情绪指数，用于识别散户情绪过热或恐慌，作为反向参考而非单独买卖依据。
+category: framework
+core_rules: [1, 2, 5]
+required_tools:
+  - get_realtime_quote
+  - get_daily_history
+  - analyze_trend
+  - search_stock_news
+aliases: [散户情绪, 情绪指数, 宝妈指数]
+default_active: false
+default_priority: 105
+market_regimes: [sector_hot, volatile]
+
+instructions: |
+  **散户情绪指数策略（Retail Sentiment Index）**
+
+  分析上下文中可能注入一行数据：
+
+  `【散户情绪指数】62.5/100（乐观，关注度 71，极端度 25）｜买入指数 0 / 卖出指数 25｜买卖比 0｜情绪偏热，注意兑现节奏，不追高。`
+
+  该指数由 A 股人气榜（东财人气榜/飙升榜、雪球关注榜）的平均涨幅、
+  上涨占比与市场涨停占比合成，衡量的是**散户关注度与情绪位置**，
+  不是个股基本面，也不是本系统原有的个股 `sentiment_score`。
+
+  ## 分档口径
+  - `< 20`：极度悲观（恐慌区）→ 反向指标，可关注分批左侧机会，但不抢反弹。
+  - `20 ~ 40`：悲观 → 等待企稳信号后分批布局。
+  - `40 ~ 60`：中性 → 跟随量价与主线强弱，不做情绪博弈。
+  - `60 ~ 80`：乐观 → 注意兑现节奏，不追高。
+  - `>= 80`：极度乐观（过热）→ 防范情绪顶与高位分歧，优先降低仓位与杠杆。
+
+  ## 使用约束
+  - 指数只描述**市场层面的情绪温度**，不能单独作为个股买卖依据；
+    必须与 `analyze_trend`、`get_daily_history` 的量价结构，以及 `search_stock_news` 的消息面交叉验证。
+  - 若上下文没有注入该行，说明数据不可用（开关关闭或热榜取数失败），
+    **不要臆造情绪数值**，直接按其他策略正常分析并说明该维度缺失。
+  - 极端分档只调整个股 `sentiment_score` 的边际倾向：
+    极度悲观且个股量价企稳可 `+5 ~ +8`；极度乐观且个股已放量滞涨可 `-5 ~ -8`。
+    中性区间不调整。
+
+  ## 输出要求
+  - 明确当前情绪分档与指数数值（有数据时）。
+  - 说明该情绪结论是否与个股量价、新闻面一致。
+  - 给出与情绪分档匹配的风险提示，而不是直接给出买卖指令。
+
+  评分调整建议：
+  - 极度悲观 + 个股量价企稳：`sentiment_score +5 ~ +8`
+  - 极度乐观 + 个股放量滞涨：`sentiment_score -5 ~ -8`
+  - 其余区间：不调整

@@ -27,14 +27,21 @@ import logging
 import multiprocessing
 import os
 import random
+import re
+import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Sequence, Tuple
 
 import pandas as pd
 import requests
+from requests.adapters import DEFAULT_POOLBLOCK, HTTPAdapter
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.poolmanager import PoolManager
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -399,6 +406,559 @@ def _terminate_akshare_process(process) -> None:
     if process.is_alive():
         process.kill()
         process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
+
+
+# ============================================================
+# 板块资金流向（东方财富 A 股行业/概念板块）
+# ------------------------------------------------------------
+# 模块级无状态封装，供 SectorFlowService 直接调用，便于单测 monkeypatch：
+#   fetch_sector_board_list()    板块清单（clist 优先，退回 bkzj 页面侧栏导航）
+#   fetch_sector_net_inflows()   板块当日主力净流入排行（ulist 批量接口）
+#   fetch_sector_flow_minutes()  单板块当日分钟累计主力净流入曲线
+#   fetch_sector_net_inflow_daily()  单板块日线主力净流入序列
+#   fetch_sector_top_stocks()    单板块当日主力净流入 Top N 成分股
+# 任何异常一律吞掉并 warning，由调用方按“取不到就不下发”处理。
+# ============================================================
+
+SECTOR_FLOW_UT = "b2884a393a59ad64002292a3e90d46a5"
+SECTOR_FLOW_CLIST_ENDPOINT = "https://push2.eastmoney.com/api/qt/clist/get"
+SECTOR_FLOW_ULIST_ENDPOINT = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+
+# 上一次完整请求全部通路失败后，短时间内的请求只走一次 IPv4 快速尝试，避免复盘被拖慢
+_SECTOR_FLOW_BREAKER_SECONDS = 120
+_SECTOR_FLOW_BREAKER_UNTIL = 0.0
+SECTOR_FLOW_KLINE_ENDPOINT = "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"
+SECTOR_FLOW_KLINE_HIST_ENDPOINT = "https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get"
+SECTOR_FLOW_BOARD_PAGE_URL = "https://data.eastmoney.com/bkzj/gn.html"
+
+# bkzj 页面侧栏导航：<a href="/bkzj/BK1036.html">半导体</a>
+_SECTOR_FLOW_BOARD_LINK_RE = re.compile(r'href="/bkzj/(BK\d+)\.html">([^<]{1,40})</a>')
+
+
+def _sector_flow_headers() -> Dict[str, str]:
+    return {
+        'User-Agent': random.choice(USER_AGENTS),
+        'Referer': 'https://data.eastmoney.com/bkzj/',
+        'Accept': '*/*',
+    }
+
+
+# ------------------------------------------------------------
+# 板块资金请求的 IPv4 兜底
+# ------------------------------------------------------------
+# 东方财富 push2 部分 CDN 调度节点的 IPv6 地址会出现「TCP 建连成功但服务端
+# 立即断开（RemoteDisconnected）」，而 getaddrinfo 默认把 IPv6 排在前面，
+# urllib3 也不会在「已建连但响应被断开」后回退 IPv4，导致 clist 接口整体不可用
+# （板块清单退化到页面解析、板块成分股直接为空）。
+# 因此这里提供一份仅用于板块资金请求的 IPv4 连接池，作为默认网络栈失败后的兜底，
+# 不改变进程内其它数据源的请求行为。
+_IPV4_SESSION: Optional[requests.Session] = None
+_IPV4_SESSION_LOCK = threading.Lock()
+
+
+def _create_ipv4_connection(
+    address: Tuple[str, int],
+    timeout: Optional[float],
+    source_address: Optional[Tuple[str, int]] = None,
+):
+    host, port = address
+    err: Optional[OSError] = None
+    for family, socktype, proto, _canonname, sockaddr in socket.getaddrinfo(
+        host, port, socket.AF_INET, socket.SOCK_STREAM
+    ):
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                sock.close()
+    if err is not None:
+        raise err
+    raise OSError("getaddrinfo returned an empty list")
+
+
+class _IPv4HTTPSConnection(HTTPSConnection):
+    def _new_conn(self):
+        return _create_ipv4_connection(
+            (self._dns_host, self.port), self.timeout, self.source_address
+        )
+
+
+class _IPv4HTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _IPv4HTTPSConnection
+
+
+class _IPv4PoolManager(PoolManager):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pool_classes_by_scheme = dict(self.pool_classes_by_scheme)
+        self.pool_classes_by_scheme["https"] = _IPv4HTTPSConnectionPool
+
+
+class _IPv4HTTPAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=DEFAULT_POOLBLOCK, **pool_kwargs):
+        self.poolmanager = _IPv4PoolManager(
+            num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs
+        )
+
+
+def _ipv4_session() -> requests.Session:
+    """返回进程内复用的 IPv4 专用 Session（仅板块资金请求使用）。"""
+    global _IPV4_SESSION
+    if _IPV4_SESSION is None:
+        with _IPV4_SESSION_LOCK:
+            if _IPV4_SESSION is None:
+                session = requests.Session()
+                session.mount("https://", _IPv4HTTPAdapter())
+                _IPV4_SESSION = session
+    return _IPV4_SESSION
+
+
+def _sector_flow_fallback_url(url: str) -> Optional[str]:
+    """push2 主节点不可达时改用备用节点；其它域名不做改写。"""
+    marker = "://push2.eastmoney.com/"
+    if marker not in url:
+        return None
+    return url.replace(marker, "://1.push2.eastmoney.com/", 1)
+
+
+def _sector_flow_request(url: str, params: Dict[str, Any], timeout: float):
+    """板块资金统一请求入口：默认网络栈 -> IPv4 连接池 -> IPv4 备用节点，失败后短暂熔断。"""
+    global _SECTOR_FLOW_BREAKER_UNTIL
+
+    breaker_active = time.monotonic() < _SECTOR_FLOW_BREAKER_UNTIL
+    attempts = [
+        ("默认网络栈", url, lambda target: requests.get(
+            target,
+            params=params,
+            headers=_sector_flow_headers(),
+            timeout=timeout,
+        )),
+    ]
+    if not breaker_active:
+        attempts.append(("IPv4 连接池", url, lambda target: _ipv4_session().get(
+            target,
+            params=params,
+            headers=_sector_flow_headers(),
+            timeout=min(timeout, 6),
+        )))
+        fallback_url = _sector_flow_fallback_url(url)
+        if fallback_url:
+            attempts.append(("IPv4 备用节点", fallback_url, lambda target: _ipv4_session().get(
+                target,
+                params=params,
+                headers=_sector_flow_headers(),
+                timeout=min(timeout, 6),
+            )))
+
+    last_exc: Optional[Exception] = None
+    for label, target, request in attempts:
+        try:
+            response = request(target)
+            _SECTOR_FLOW_BREAKER_UNTIL = 0.0
+            return response
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            last_exc = exc
+            logger.info("[板块资金] %s 请求失败，尝试下一通路: %s", label, exc)
+            if not breaker_active:
+                time.sleep(0.2)
+
+    if not breaker_active:
+        _SECTOR_FLOW_BREAKER_UNTIL = time.monotonic() + _SECTOR_FLOW_BREAKER_SECONDS
+    raise last_exc  # type: ignore[misc]
+
+
+def _fetch_sector_board_list_clist(timeout: float) -> List[Dict[str, str]]:
+    """通过 clist 接口取板块清单；接口被拒时返回空列表。"""
+    boards: List[Dict[str, str]] = []
+    for fs, board_type in (("m:90+t:3", "concept"), ("m:90+t:2", "industry")):
+        params = {
+            'pn': 1,
+            'pz': 500,
+            'po': 1,
+            'np': 1,
+            'fltt': 2,
+            'invt': 2,
+            'fid': 'f62',
+            'fs': fs,
+            'fields': 'f12,f14',
+            'ut': SECTOR_FLOW_UT,
+        }
+        try:
+            response = _sector_flow_request(SECTOR_FLOW_CLIST_ENDPOINT, params, timeout)
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001 - 外部接口异常不应中断调用方
+            logger.warning("[板块资金] clist 板块清单不可用(%s): %s", board_type, exc)
+            continue
+
+        rows = ((payload or {}).get("data") or {}).get("diff") or []
+        if isinstance(rows, dict):
+            rows = list(rows.values())
+        for row in rows:
+            code = str(row.get("f12") or "").strip().upper()
+            name = str(row.get("f14") or "").strip()
+            if code.startswith("BK") and name:
+                boards.append({"code": code, "name": name, "type": board_type})
+    return boards
+
+
+def _fetch_sector_board_list_html(timeout: float) -> List[Dict[str, str]]:
+    """从 bkzj 页面侧栏导航解析行业/概念板块清单（排除地域板块）。"""
+    try:
+        response = _sector_flow_request(SECTOR_FLOW_BOARD_PAGE_URL, {}, timeout)
+        text = response.text
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[板块资金] bkzj 板块清单页面不可用: %s", exc)
+        return []
+
+    boards: List[Dict[str, str]] = []
+    seen = set()
+    for code, name in _SECTOR_FLOW_BOARD_LINK_RE.findall(text or ""):
+        name = name.strip()
+        # 地域板块统一以“板块”结尾（如 新疆板块），与行业/概念板块区分
+        if not name or code in seen or name.endswith("板块"):
+            continue
+        seen.add(code)
+        boards.append({"code": code, "name": name, "type": "board"})
+    return boards
+
+
+def fetch_sector_board_list(timeout: float = 10.0) -> List[Dict[str, str]]:
+    """获取 A 股行业/概念板块清单。
+
+    Returns:
+        ``[{"code": "BK1036", "name": "半导体", "type": "concept"}]``；
+        两个来源都不可用时返回空列表。
+    """
+    boards = _fetch_sector_board_list_clist(timeout)
+    if boards:
+        return boards
+    return _fetch_sector_board_list_html(timeout)
+
+
+def _parse_sector_inflow_batch(batch: Sequence[str], timeout: float) -> Dict[str, Dict[str, Any]]:
+    params = {
+        'fltt': 2,
+        'invt': 2,
+        'fields': 'f12,f14,f62',
+        'secids': ','.join(f"90.{code}" for code in batch),
+        'ut': SECTOR_FLOW_UT,
+    }
+    response = _sector_flow_request(SECTOR_FLOW_ULIST_ENDPOINT, params, timeout)
+    payload = response.json() or {}
+    rows = (payload.get("data") or {}).get("diff") or []
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+
+    result: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        code = str(row.get("f12") or "").strip().upper()
+        value = safe_float(row.get("f62"))
+        if not code or value is None:
+            continue
+        result[code] = {"name": str(row.get("f14") or "").strip(), "net_inflow": value}
+    return result
+
+
+def fetch_sector_net_inflows(
+    codes: Sequence[str],
+    timeout: float = 10.0,
+    batch_size: int = 200,
+    max_workers: int = 4,
+) -> Dict[str, Dict[str, Any]]:
+    """批量获取板块当日主力净流入。
+
+    Args:
+        codes: 板块代码（``BK1036``）
+        timeout: 单次请求超时
+        batch_size: 单次请求的 secid 数量（实测 300 仍可用，默认留余量）
+        max_workers: 并发批次数
+
+    Returns:
+        ``{"BK1036": {"name": "半导体", "net_inflow": 23824181504.0}}``（单位元）；
+        失败批次直接跳过，整体失败返回空字典。
+    """
+    normalized = [str(code).strip().upper() for code in codes if str(code).strip()]
+    if not normalized:
+        return {}
+
+    chunks = [normalized[i:i + batch_size] for i in range(0, len(normalized), batch_size)]
+
+    def _safe_batch(batch: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        try:
+            return _parse_sector_inflow_batch(batch, timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[板块资金] ulist 净流入批次失败(%d 个板块): %s", len(batch), exc)
+            return {}
+
+    result: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(chunks)))) as pool:
+        for batch_result in pool.map(_safe_batch, chunks):
+            result.update(batch_result)
+    return result
+
+
+def fetch_sector_flow_minutes(secid: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    """获取单个板块当日 1 分钟累计主力净流入曲线。
+
+    Args:
+        secid: 板块代码（``BK1036`` 或 ``90.BK1036``）
+
+    Returns:
+        ``{"code": "BK1036", "name": "半导体", "trade_date": "2026-11-27",
+        "times": ["09:31", ...], "values": [2527464832.0, ...]}``（单位元）；
+        无数据或请求失败返回 ``None``。
+    """
+    code = str(secid or "").strip().upper()
+    if not code:
+        return None
+    params = {
+        'lmt': 0,
+        'klt': 1,
+        'secid': code if "." in code else f"90.{code}",
+        'fields1': 'f1,f2,f3,f7',
+        'fields2': 'f51,f52,f53,f54,f55,f56,f57',
+        'ut': SECTOR_FLOW_UT,
+    }
+    try:
+        response = _sector_flow_request(SECTOR_FLOW_KLINE_ENDPOINT, params, timeout)
+        payload = response.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[板块资金] 分钟资金流获取失败(%s): %s", code, exc)
+        return None
+
+    data = payload.get("data") or {}
+    klines = data.get("klines") or []
+    times: List[str] = []
+    values: List[float] = []
+    trade_date = ""
+    for line in klines:
+        parts = str(line).split(",")
+        if len(parts) < 2:
+            continue
+        stamp = parts[0].strip()
+        value = safe_float(parts[1])
+        if value is None or " " not in stamp:
+            continue
+        day, _, clock = stamp.partition(" ")
+        if not trade_date:
+            trade_date = day
+        if day != trade_date:
+            # 只保留基准交易日内的点，避免跨日数据拼接
+            continue
+        times.append(clock[:5])
+        values.append(value)
+
+    if not times:
+        return None
+    return {
+        "code": str(data.get("code") or code).strip().upper(),
+        "name": str(data.get("name") or "").strip(),
+        "trade_date": trade_date,
+        "times": times,
+        "values": values,
+    }
+
+
+def fetch_sector_net_inflow_daily(
+    secid: str,
+    days: int = 60,
+    timeout: float = 10.0,
+) -> Optional[Dict[str, Any]]:
+    """获取单个板块的日线主力净流入序列。
+
+    Args:
+        secid: 板块代码（``BK1036`` 或 ``90.BK1036``）
+        days: 回看的交易日数量
+        timeout: 单次请求超时
+
+    Returns:
+        ``{"code": "BK1036", "name": "半导体", "dates": ["2026-09-01", ...],
+        "values": [1234567890.0, ...]}``（单位元，日期升序）；
+        无数据或请求失败返回 ``None``。
+    """
+    code = str(secid or "").strip().upper()
+    if not code:
+        return None
+    params = {
+        'lmt': max(1, int(days)),
+        'klt': 101,
+        'secid': code if "." in code else f"90.{code}",
+        'fields1': 'f1,f2,f3,f7',
+        'fields2': 'f51,f52,f53,f54,f55,f56',
+        'ut': SECTOR_FLOW_UT,
+    }
+    try:
+        response = _sector_flow_request(SECTOR_FLOW_KLINE_HIST_ENDPOINT, params, timeout)
+        payload = response.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[板块资金] 日线资金流获取失败(%s): %s", code, exc)
+        return None
+
+    data = payload.get("data") or {}
+    dates: List[str] = []
+    values: List[float] = []
+    for line in data.get("klines") or []:
+        parts = str(line).split(",")
+        if len(parts) < 2:
+            continue
+        day = parts[0].strip()
+        value = safe_float(parts[1])
+        if not day or value is None:
+            continue
+        dates.append(day)
+        values.append(value)
+
+    if not dates:
+        return None
+    return {
+        "code": str(data.get("code") or code).strip().upper(),
+        "name": str(data.get("name") or "").strip(),
+        "dates": dates,
+        "values": values,
+    }
+
+
+def fetch_sector_top_stocks(
+    secid: str,
+    limit: int = 10,
+    timeout: float = 10.0,
+) -> List[Dict[str, Any]]:
+    """获取单个板块当日主力净流入最高的前 N 只成分股。
+
+    Args:
+        secid: 板块代码（``BK1036`` 或 ``90.BK1036``）
+        limit: 返回的个股数量
+        timeout: 单次请求超时
+
+    Returns:
+        ``[{"code": "688981", "name": "中芯国际", "price": 88.5,
+        "change_pct": 3.21, "net_inflow": 1234000000.0}]``（金额单位元）；
+        接口不可用或无数据返回空列表。
+    """
+    code = str(secid or "").strip().upper()
+    if not code:
+        return []
+    board = code.split(".")[-1]
+    params = {
+        'pn': 1,
+        'pz': max(1, int(limit)),
+        'po': 1,
+        'np': 1,
+        'fltt': 2,
+        'invt': 2,
+        'fid': 'f62',
+        'fs': f"b:{board}",
+        'fields': 'f12,f14,f2,f3,f62',
+        'ut': SECTOR_FLOW_UT,
+    }
+    try:
+        response = _sector_flow_request(SECTOR_FLOW_CLIST_ENDPOINT, params, timeout)
+        payload = response.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[板块资金] 板块成分股资金流获取失败(%s): %s", code, exc)
+        return []
+
+    rows = ((payload or {}).get("data") or {}).get("diff") or []
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+
+    stocks: List[Dict[str, Any]] = []
+    for row in rows:
+        stock_code = str(row.get("f12") or "").strip()
+        name = str(row.get("f14") or "").strip()
+        value = safe_float(row.get("f62"))
+        if not stock_code or not name or value is None:
+            continue
+        stocks.append({
+            "code": stock_code,
+            "name": name,
+            "price": safe_float(row.get("f2")),
+            "change_pct": safe_float(row.get("f3")),
+            "net_inflow": value,
+        })
+    return stocks
+
+
+# ------------------------------------------------------------
+# 同花顺板块资金流（东财 push2 不可用时的降级源）
+# ------------------------------------------------------------
+# 同花顺数据中心资金流接口需要 hexin-v 反爬参数，这里直接复用 akshare 的封装
+# （``stock_fund_flow_industry`` / ``stock_fund_flow_concept``），不再维护第二份
+# 反爬实现；同花顺与东财的主力/大单统计口径不同，仅作降级排行使用。
+THS_SECTOR_FLOW_BOARD_TYPES = ("industry", "concept")
+THS_SECTOR_FLOW_PERIODS = ("即时", "5日排行", "20日排行")
+
+
+def fetch_sector_net_inflows_ths(
+    board_type: str = "industry",
+    period: str = "即时",
+) -> List[Dict[str, Any]]:
+    """获取同花顺行业/概念板块资金流排行（东财不可用时的降级源）。
+
+    Args:
+        board_type: ``industry``（行业）或 ``concept``（概念）
+        period: ``即时`` / ``5日排行`` / ``20日排行``
+
+    Returns:
+        ``[{"code": "THS:半导体", "name": "半导体", "net_inflow": 1230000000.0}]``
+        （金额单位元，由同花顺的亿元口径换算）；接口不可用或无数据返回空列表。
+    """
+    board = str(board_type or "").strip().lower()
+    symbol = str(period or "").strip()
+    if board not in THS_SECTOR_FLOW_BOARD_TYPES or symbol not in THS_SECTOR_FLOW_PERIODS:
+        return []
+
+    try:
+        import akshare.stock_feature.stock_fund_flow as ths_module
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[板块资金] akshare 同花顺资金流不可用: %s", exc)
+        return []
+
+    fetch = ths_module.stock_fund_flow_concept if board == "concept" else ths_module.stock_fund_flow_industry
+    original_get_tqdm = getattr(ths_module, "get_tqdm", None)
+    try:
+        if original_get_tqdm is not None:
+            # 同花顺接口按页抓取，akshare 会往 stderr 打进度条；服务端日志里没有意义，局部静默。
+            ths_module.get_tqdm = lambda enable=True: (lambda iterable, *args, **kwargs: iterable)
+        frame = fetch(symbol=symbol)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[板块资金] 同花顺资金流获取失败(%s/%s): %s", board, symbol, exc)
+        return []
+    finally:
+        if original_get_tqdm is not None:
+            ths_module.get_tqdm = original_get_tqdm
+
+    if frame is None or getattr(frame, "empty", True):
+        return []
+
+    name_column = "行业" if "行业" in frame.columns else frame.columns[1]
+    amount_column = next((column for column in frame.columns if str(column).startswith("净额")), None)
+    if amount_column is None:
+        logger.warning("[板块资金] 同花顺资金流缺少净额列(%s/%s)", board, symbol)
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    for _, record in frame.iterrows():
+        name = str(record.get(name_column) or "").strip()
+        # 同花顺返回的净额单位为亿元，这里统一换算为元，与东财口径保持一致
+        value_yi = safe_float(record.get(amount_column))
+        if not name or value_yi is None:
+            continue
+        rows.append({
+            "code": f"THS:{name}",
+            "name": name,
+            "net_inflow": float(value_yi) * 100000000.0,
+        })
+    return rows
 
 
 class AkshareFetcher(BaseFetcher):

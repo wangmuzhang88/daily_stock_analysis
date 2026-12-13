@@ -51,6 +51,7 @@ from src.utils.data_processing import (
     extract_fundamental_detail_fields,
     extract_board_detail_fields,
     extract_market_structure_detail_field,
+    extract_tdx_intel_detail_field,
     extract_realtime_detail_fields,
 )
 from src.analysis_context_pack_overview import (
@@ -656,6 +657,7 @@ def get_history_detail(
             result.get("context_snapshot"),
             result.get("raw_result"),
         )
+        tdx_intel = extract_tdx_intel_detail_field(context_snapshot)
 
         details = ReportDetails(
             news_content=result.get("news_content"),
@@ -669,6 +671,7 @@ def get_history_detail(
             sector_rankings=extracted_boards.get("sector_rankings"),
             concept_rankings=extracted_boards.get("concept_rankings"),
             market_structure=market_structure,
+            tdx_intel=tdx_intel,
         )
         
         return AnalysisReport(

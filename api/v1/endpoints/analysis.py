@@ -96,6 +96,7 @@ from src.utils.data_processing import (
     extract_fundamental_detail_fields,
     extract_board_detail_fields,
     extract_market_structure_detail_field,
+    extract_tdx_intel_detail_field,
     extract_realtime_detail_fields,
 )
 from src.utils.market_review_region import normalize_market_review_region_lenient
@@ -1339,6 +1340,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     sector_rankings=extracted_boards.get("sector_rankings"),
                     concept_rankings=extracted_boards.get("concept_rankings"),
                     market_structure=market_structure,
+                    tdx_intel=extract_tdx_intel_detail_field(context_snapshot),
                 )
 
             raw_dict = raw_result if isinstance(raw_result, dict) else {}
@@ -1648,6 +1650,7 @@ def _build_analysis_report(
             sector_rankings=extracted_boards.get("sector_rankings"),
             concept_rankings=extracted_boards.get("concept_rankings"),
             market_structure=market_structure,
+            tdx_intel=extract_tdx_intel_detail_field(context_snapshot),
         )
 
     return AnalysisReport(

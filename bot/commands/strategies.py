@@ -45,19 +45,25 @@ class StrategiesCommand(BotCommand):
 
         try:
             from src.agent.factory import get_skill_manager
+            from src.agent.skills.defaults import resolve_active_skill_ids
             from src.config import get_config
 
             config = get_config()
             sm = get_skill_manager(config)
-            from src.agent.factory import DEFAULT_AGENT_SKILLS
-
-            # Derive activation status from config without mutating the skill
-            # manager — this is a read-only listing command.
-            configured_active: set = set(config.agent_skills or DEFAULT_AGENT_SKILLS)
-
             all_skills = sm.list_skills()
             if not all_skills:
                 return BotResponse.text_response("📋 暂无可用策略。请检查 strategies/ 目录。")
+
+            # Read-only listing: mirror what the analysis pipeline activates.
+            # ``include_router_defaults=False`` keeps the reported default at the
+            # single primary skill instead of the router bundle.
+            configured_active: set = set(
+                resolve_active_skill_ids(
+                    config,
+                    all_skills,
+                    include_router_defaults=False,
+                )
+            )
 
             skills = all_skills
             if show_active_only:

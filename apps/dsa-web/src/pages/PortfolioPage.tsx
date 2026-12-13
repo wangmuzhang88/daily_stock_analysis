@@ -49,6 +49,7 @@ import type {
   PortfolioSide,
   PortfolioSnapshotResponse,
   PortfolioTradeListItem,
+  PortfolioTzzbSyncResponse,
 } from '../types/portfolio';
 import { areStockCodesEquivalent, normalizeStockCode } from '../utils/stockCode';
 import { parseDecisionSignalDate } from '../utils/decisionSignalTime';
@@ -670,6 +671,8 @@ const PortfolioPage: React.FC = () => {
   const [csvParseResult, setCsvParseResult] = useState<PortfolioImportParseResponse | null>(null);
   const [csvCommitResult, setCsvCommitResult] = useState<PortfolioImportCommitResponse | null>(null);
   const [brokerLoadWarning, setBrokerLoadWarning] = useState<string | null>(null);
+  const [tzzbSyncing, setTzzbSyncing] = useState(false);
+  const [tzzbSyncResult, setTzzbSyncResult] = useState<PortfolioTzzbSyncResponse | null>(null);
 
   const [eventType, setEventType] = useState<EventType>('trade');
   const [eventDateFrom, setEventDateFrom] = useState('');
@@ -1198,8 +1201,20 @@ const PortfolioPage: React.FC = () => {
     }
   };
 
-  const openDeleteDialog = (item: PendingDelete) => {
-    if (!writableAccountId) {
+  const handleSyncTzzb = async () => {
+    try {
+      setTzzbSyncing(true);
+      const result = await portfolioApi.syncTzzbHoldings();
+      setTzzbSyncResult(result);
+      await refreshPortfolioData();
+    } catch (err) {
+      setError(getParsedApiError(err));
+    } finally {
+      setTzzbSyncing(false);
+    }
+  };
+
+  const openDeleteDialog = (item: PendingDelete) => {    if (!writableAccountId) {
       setWriteWarning('请先在右上角选择具体账户，再进行删除修正。');
       return;
     }
@@ -1978,6 +1993,34 @@ const PortfolioPage: React.FC = () => {
           </form>
         </Card>
       </section>
+
+      <Card padding="md">
+        <h3 className="text-sm font-semibold text-foreground mb-3">同花顺投资账本（MCP）同步</h3>
+        <div className="space-y-2">
+          <p className="text-xs text-secondary">
+            通过 MCP 只读拉取投资账本 PC 端已同步的持仓与可用资金，写入
+            <span className="mx-1 font-medium text-foreground">投资账本·</span>
+            账户；同一快照重复同步会覆盖而不是追加。数据新鲜度取决于投资账本 PC 端最后同步时间。
+          </p>
+          <button type="button" className="btn-secondary w-full" disabled={tzzbSyncing} onClick={() => void handleSyncTzzb()}>
+            {tzzbSyncing ? '同步中...' : '从投资账本同步'}
+          </button>
+          {tzzbSyncResult ? (
+            <InlineAlert
+              variant={tzzbSyncResult.stale ? 'warning' : 'success'}
+              title={tzzbSyncResult.stale ? '数据未同步' : '同步完成'}
+              message={[
+                `账户：${tzzbSyncResult.accountName}（#${tzzbSyncResult.accountId}）`,
+                `持仓：${tzzbSyncResult.holdingCount} 只`,
+                `可用资金：${formatMoney(tzzbSyncResult.availableFunds)}`,
+                `最后同步：${tzzbSyncResult.lastSyncTime ?? '未知'}`,
+                ...tzzbSyncResult.warnings,
+              ].join('；')}
+              className="rounded-lg px-3 py-2 text-xs shadow-none"
+            />
+          ) : null}
+        </div>
+      </Card>
 
       <section className="grid grid-cols-1 xl:grid-cols-2 gap-3">
         <Card padding="md">

@@ -21,6 +21,7 @@ import type {
   PortfolioSnapshotResponse,
   PortfolioTradeCreateRequest,
   PortfolioTradeListResponse,
+  PortfolioTzzbSyncResponse,
 } from '../types/portfolio';
 
 type SnapshotQuery = {
@@ -285,5 +286,10 @@ export const portfolioApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
     return toCamelCase<PortfolioImportCommitResponse>(response.data);
+  },
+
+  async syncTzzbHoldings(): Promise<PortfolioTzzbSyncResponse> {
+    const response = await apiClient.post<Record<string, unknown>>('/api/v1/portfolio/imports/tzzb/sync');
+    return toCamelCase<PortfolioTzzbSyncResponse>(response.data);
   },
 };

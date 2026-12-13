@@ -4,8 +4,13 @@ SkillRouter — rule-based skill selection.
 
 Selects which trading skills to apply based on:
 1. User-explicit request (highest priority)
-2. Market regime detection from technical data in ``AgentContext``
-3. Centralised default fallback
+2. ``AGENT_SKILLS`` configuration
+3. Market regime detection from technical data in ``AgentContext``
+4. Centralised default fallback
+
+The actual resolution order lives in
+``src.agent.skills.defaults.resolve_active_skill_ids`` so that the router,
+the analysis pipeline and the ``/strategies`` listing cannot drift apart.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from typing import List, Optional
 from src.agent.protocols import AgentContext
 from src.agent.skills.defaults import (
     get_default_router_skill_ids,
-    get_regime_skill_ids,
+    resolve_active_skill_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,38 +36,17 @@ class SkillRouter:
         max_count: int = 3,
     ) -> List[str]:
         requested_skills = ctx.meta.get("skills_requested") or ctx.meta.get("strategies_requested", [])
-        if requested_skills:
-            logger.info("[SkillRouter] user-requested skills: %s", requested_skills)
-            return requested_skills[:max_count]
-
-        routing_mode = self._get_routing_mode()
-        if routing_mode == "manual":
-            selected = self._get_manual_skills(max_count=max_count)
-            logger.info("[SkillRouter] manual mode — using skills: %s", selected)
-            return selected
-
-        available_skills = self._get_available_skills()
-        skill_catalog = available_skills or None
-        available_ids = {skill.name for skill in available_skills}
         regime = self._detect_regime(ctx)
-        if regime:
-            selected = get_regime_skill_ids(
-                regime,
-                skill_catalog,
-                max_count=max_count,
-                available_skill_ids=available_ids or None,
-            )
-            if selected:
-                logger.info("[SkillRouter] regime=%s -> skills: %s", regime, selected)
-                return selected
 
-        default_skills = get_default_router_skill_ids(
-            skill_catalog,
-            max_count=max_count,
-            available_skill_ids=available_ids or None,
+        selected = resolve_active_skill_ids(
+            self._get_config(),
+            self._get_available_skills() or None,
+            requested=requested_skills or None,
+            regime=regime,
         )
-        logger.info("[SkillRouter] using default skills: %s", default_skills)
-        return default_skills
+        selected = selected[:max_count]
+        logger.info("[SkillRouter] regime=%s -> skills: %s", regime, selected)
+        return selected
 
     def select_strategies(
         self,
@@ -99,19 +83,14 @@ class SkillRouter:
         return None
 
     @staticmethod
-    def _get_routing_mode() -> str:
+    def _get_config():
         try:
             from src.config import get_config
 
-            config = get_config()
-            return getattr(config, "agent_skill_routing", "auto")
+            return get_config()
         except Exception:
-            logger.warning("Failed to get routing mode, falling back to auto", exc_info=True)
-            return "auto"
-
-    @staticmethod
-    def _get_available_ids() -> set:
-        return {skill.name for skill in SkillRouter._get_available_skills()}
+            logger.warning("Failed to get config, using catalog defaults", exc_info=True)
+            return None
 
     @staticmethod
     def _get_available_skills() -> list:
@@ -128,35 +107,6 @@ class SkillRouter:
         except Exception:
             logger.warning("Failed to get available skills", exc_info=True)
             return []
-
-    @classmethod
-    def _get_manual_skills(cls, max_count: int) -> List[str]:
-        configured: List[str] = []
-        try:
-            from src.config import get_config
-
-            config = get_config()
-            configured = [
-                skill_id
-                for skill_id in getattr(config, "agent_skills", []) or []
-                if isinstance(skill_id, str) and skill_id
-            ]
-        except Exception:
-            logger.warning("Failed to get manual skills config", exc_info=True)
-            configured = []
-
-        available_skills = cls._get_available_skills()
-        skill_catalog = available_skills or None
-        available = {skill.name for skill in available_skills}
-        selected = [skill_id for skill_id in configured if skill_id in available][:max_count]
-        if selected:
-            return selected
-
-        return get_default_router_skill_ids(
-            skill_catalog,
-            max_count=max_count,
-            available_skill_ids=available or None,
-        )
 
 
 StrategyRouter = SkillRouter

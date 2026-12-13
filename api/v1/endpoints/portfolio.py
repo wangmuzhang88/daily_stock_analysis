@@ -34,6 +34,7 @@ from api.v1.schemas.portfolio import (
     PortfolioSnapshotResponse,
     PortfolioTradeListResponse,
     PortfolioTradeCreateRequest,
+    PortfolioTzzbSyncResponse,
 )
 from src.services.task_queue import get_task_queue
 from src.services.portfolio_import_service import PortfolioImportService
@@ -44,6 +45,8 @@ from src.services.portfolio_service import (
     PortfolioOversellError,
     PortfolioService,
 )
+from src.services.tzzb_mcp_client import TzzbMcpAuthError, TzzbMcpError
+from src.services.tzzb_portfolio_sync import TzzbPortfolioSyncService
 
 logger = logging.getLogger(__name__)
 
@@ -624,6 +627,31 @@ def commit_csv_import(
         raise _bad_request(exc)
     except Exception as exc:
         raise _internal_error("Commit CSV import failed", exc)
+
+
+@router.post(
+    "/imports/tzzb/sync",
+    response_model=PortfolioTzzbSyncResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        502: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
+    summary="Sync holdings from 同花顺投资账本 MCP (read-only upstream)",
+)
+def sync_tzzb_holdings() -> PortfolioTzzbSyncResponse:
+    syncer = TzzbPortfolioSyncService()
+    try:
+        return PortfolioTzzbSyncResponse(**syncer.sync())
+    except TzzbMcpAuthError as exc:
+        raise _bad_request(exc)
+    except TzzbMcpError as exc:
+        raise api_error(502, "tzzb_mcp_error", str(exc))
+    except PortfolioBusyError as exc:
+        raise _conflict_error(error="portfolio_busy", message=str(exc))
+    except Exception as exc:
+        raise _internal_error("Sync 投资账本 holdings failed", exc)
 
 
 @router.post(

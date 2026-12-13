@@ -104,6 +104,8 @@ from src.schemas.decision_scale import (
 from src.schemas.report_schema import AnalysisReportSchema
 from src.market_context import detect_market, get_market_role, get_market_guidelines
 from src.services.daily_market_context import format_daily_market_context_prompt_section
+from src.services.strategy_signal_context import build_strategy_signal_summary
+from src.services.policy_theme_context import build_policy_theme_summary
 from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
 
@@ -4164,12 +4166,24 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         
         try:
             # 格式化输入（包含技术面数据和新闻）
+            strategy_signals_summary = build_strategy_signal_summary(
+                code,
+                context=context,
+                report_language=report_language,
+            )
+            policy_theme_summary = build_policy_theme_summary(
+                code,
+                stock_name=name,
+                report_language=report_language,
+            )
             prompt = self._format_prompt(
                 context,
                 name,
                 news_context,
                 report_language=report_language,
                 analysis_context_pack_summary=analysis_context_pack_summary,
+                strategy_signals_summary=strategy_signals_summary,
+                policy_theme_summary=policy_theme_summary,
             )
             legacy_audit_context = {
                 "language": report_language,
@@ -4357,6 +4371,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         news_context: Optional[str] = None,
         report_language: str = "zh",
         analysis_context_pack_summary: Optional[str] = None,
+        strategy_signals_summary: Optional[str] = None,
+        policy_theme_summary: Optional[str] = None,
     ) -> str:
         """
         格式化分析提示词（决策仪表盘 v2.0）
@@ -4464,6 +4480,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             prompt += market_structure_section
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             prompt += analysis_context_pack_summary
+        if isinstance(strategy_signals_summary, str) and strategy_signals_summary:
+            prompt += strategy_signals_summary
+        if isinstance(policy_theme_summary, str) and policy_theme_summary:
+            prompt += f"\n{policy_theme_summary}"
         if english:
             prompt += f"""
 

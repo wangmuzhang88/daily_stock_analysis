@@ -46,20 +46,12 @@ class SkillRouterWarningTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertTrue(any("Failed to get available skills" in line for line in cm.output))
 
-    def test_get_routing_mode_logs_warning(self) -> None:
+    def test_get_config_logs_warning(self) -> None:
         with patch("src.config.get_config", side_effect=RuntimeError("no config")):
             with self.assertLogs("src.agent.skills.router", level=logging.WARNING) as cm:
-                result = SkillRouter._get_routing_mode()
-        self.assertEqual(result, "auto")
-        self.assertTrue(any("Failed to get routing mode" in line for line in cm.output))
-
-    def test_get_manual_skills_logs_warning(self) -> None:
-        with patch("src.config.get_config", side_effect=RuntimeError("cfg error")):
-            with patch.object(SkillRouter, "_get_available_skills", return_value=[]):
-                with self.assertLogs("src.agent.skills.router", level=logging.WARNING) as cm:
-                    result = SkillRouter._get_manual_skills(max_count=3)
-        self.assertIsInstance(result, list)
-        self.assertTrue(any("Failed to get manual skills config" in line for line in cm.output))
+                result = SkillRouter._get_config()
+        self.assertIsNone(result)
+        self.assertTrue(any("Failed to get config" in line for line in cm.output))
 
 
 class SkillAggregatorDebugLogTests(unittest.TestCase):

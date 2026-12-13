@@ -11,12 +11,17 @@ This module centralises:
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+logger = logging.getLogger(__name__)
 
 _BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "strategies"
+
+# Sentinel accepted by ``AGENT_SKILLS`` / request payloads to mean "every skill".
+ALL_SKILLS_ID = "all"
 
 SKILL_AGENT_PREFIX = "skill_"
 LEGACY_STRATEGY_AGENT_PREFIX = "strategy_"
@@ -26,6 +31,17 @@ LEGACY_STRATEGY_CONSENSUS_AGENT_NAME = "strategy_consensus"
 CORE_TRADING_SKILL_POLICY_ZH = """## 默认技能基线（必须严格遵守）
 
 当前激活的 skills 可以补充细化分析视角，但默认风险控制和交易节奏必须遵守以下基线。
+
+### 0. 投资主线（结构性偏好）
+以下三条是长期结构性主线，用于解释行业景气、题材持续性与个股逻辑，本身不构成买入理由：
+- **国产替代**：卡脖子环节的国产化率提升、供应链安全、替代空间与订单落地
+- **科技自主**：半导体、工业软件、高端装备、新材料等自主可控方向的技术突破与政策支持
+- **扩大内需**：居民消费、设备更新、以旧换新、服务消费等内需修复方向的需求弹性
+
+使用约束：
+- 主线只作为**行业定位与题材溢价的解释框架**，需在报告中说明个股与哪条主线对应、对应到什么程度
+- 主线偏好不得突破下面的趋势、乖离率、仓位与止损纪律，也不能替代业绩与估值验证
+- 仅有主线叙事、缺乏业绩或订单验证的标的，必须在风险点中标注「纯题材驱动」
 
 ### 1. 严进策略（不追高）
 - **绝对不追高**：当股价偏离 MA5 超过 5% 时，坚决不买入
@@ -61,6 +77,17 @@ CORE_TRADING_SKILL_POLICY_ZH = """## 默认技能基线（必须严格遵守）
 CORE_TRADING_SKILL_POLICY_EN = """## Default Skill Baseline (must be followed strictly)
 
 The currently activated skills may refine the analysis perspective, but the default risk controls and trading rhythm must follow this baseline.
+
+### 0. Structural investment themes (long-term preference)
+The three themes below explain industry momentum, theme durability and stock logic; they are not buy reasons by themselves:
+- **Import substitution**: rising localisation rate in bottlenecked supply chains, supply-chain security, substitution headroom and order wins
+- **Technological self-reliance**: technology breakthroughs and policy support in semiconductors, industrial software, high-end equipment and new materials
+- **Domestic demand expansion**: demand elasticity from consumption recovery, equipment renewal, trade-in programmes and services consumption
+
+Usage constraints:
+- Themes are only an **explanatory frame for industry positioning and theme premium**; state explicitly which theme a stock maps to and how strongly
+- Theme preference must never override the trend, bias, position-sizing and stop-loss rules below, nor replace earnings and valuation checks
+- Stocks with only a theme narrative and no earnings or order validation must be flagged as "theme-driven only" in the risk section
 
 ### 1. Strict entry (no chasing)
 - **Never chase highs**: when the price deviates more than 5% above MA5, do not buy
@@ -300,6 +327,152 @@ def get_regime_skill_ids(
         max_count=max_count,
         available_skill_ids=normalized_available,
     )
+
+
+def _catalog_skill_ids(skills: Iterable[object]) -> tuple[List[str], List[object]]:
+    """Return candidate skill ids in priority order alongside the skill objects."""
+    candidates, _ = _iter_candidate_skills(skills)
+    skill_ids = [
+        str(getattr(skill, "name", "")).strip()
+        for skill in candidates
+        if str(getattr(skill, "name", "")).strip()
+    ]
+    return skill_ids, candidates
+
+
+def expand_skill_selection(
+    raw_skill_ids: Optional[Iterable[str]],
+    *,
+    skills: Optional[Iterable[object]] = None,
+    available_skill_ids: Optional[Iterable[str]] = None,
+) -> tuple[List[str], List[str]]:
+    """Expand the ``all`` alias and validate ids against the catalog.
+
+    This is the only place in the codebase that understands ``all``.
+    Returns ``(selected_ids, unknown_ids)``, preserving input order.
+    """
+    if skills is not None:
+        catalog_ids, _ = _catalog_skill_ids(skills)
+    else:
+        catalog_ids = _normalize_available_ids(available_skill_ids)
+    available_lookup = set(catalog_ids)
+
+    selected: List[str] = []
+    unknown: List[str] = []
+    for raw in raw_skill_ids or []:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if cleaned.lower() == ALL_SKILLS_ID:
+            for skill_id in catalog_ids:
+                if skill_id not in selected:
+                    selected.append(skill_id)
+            continue
+        if cleaned in available_lookup:
+            if cleaned not in selected:
+                selected.append(cleaned)
+        elif cleaned not in unknown:
+            unknown.append(cleaned)
+
+    return selected, unknown
+
+
+def resolve_active_skill_selection(
+    config: Optional[object],
+    all_skills: Optional[Iterable[object]] = None,
+    *,
+    requested: Optional[Iterable[str]] = None,
+    regime: Optional[str] = None,
+    include_router_defaults: bool = True,
+) -> tuple[List[str], str]:
+    """Resolve which skills are active and which tier decided it.
+
+    Resolution order, first non-empty tier wins:
+
+    1. explicit ``requested`` ids (request payload / bot command)
+    2. ``config.agent_skills`` (the ``AGENT_SKILLS`` setting, ``all`` included)
+    3. skills whose ``market_regimes`` contains ``regime``
+    4. ``default_router`` skills
+    5. ``default_active`` skills
+
+    ``include_router_defaults=False`` skips tier 4, which is what the analysis
+    pipeline uses: its implicit default is the single primary skill rather than
+    the router bundle.
+
+    Skills without ``market_regimes`` stay in the catalog (they are selectable
+    explicitly or through ``all``), but they never win tier 3, so auto-routing
+    results are unchanged.
+    """
+    skill_pool = _load_builtin_skill_catalog() if all_skills is None else all_skills
+    catalog_ids, candidates = _catalog_skill_ids(skill_pool)
+    if not catalog_ids:
+        return [], "empty"
+    available = set(catalog_ids)
+
+    selected, unknown = expand_skill_selection(requested, skills=candidates)
+    if unknown:
+        logger.warning("[SkillDefaults] Ignoring unknown requested skill ids: %s", unknown)
+    if selected:
+        return selected, "request"
+
+    # An explicit (even empty) request means "use the default tier", not
+    # "fall back to AGENT_SKILLS": callers such as the chat API rely on an
+    # empty ``skills`` list overriding the configured default.
+    if requested is None:
+        configured = getattr(config, "agent_skills", None) if config is not None else None
+        if configured:
+            selected, unknown = expand_skill_selection(configured, skills=candidates)
+            if unknown:
+                logger.warning("[SkillDefaults] Ignoring unknown configured skill ids: %s", unknown)
+            if selected:
+                return selected, "config"
+
+    regime_name = (regime or "").strip().lower()
+    if regime_name:
+        matched: List[str] = []
+        for skill in candidates:
+            skill_regimes = {
+                str(item).strip().lower()
+                for item in (getattr(skill, "market_regimes", None) or [])
+                if str(item).strip()
+            }
+            if regime_name in skill_regimes:
+                matched.append(str(getattr(skill, "name", "")).strip())
+        if matched:
+            return matched, "regime"
+
+    if include_router_defaults:
+        router_defaults = get_default_router_skill_ids(
+            candidates,
+            available_skill_ids=available,
+        )
+        if router_defaults:
+            return router_defaults, "default_router"
+
+    return get_default_active_skill_ids(
+        candidates,
+        available_skill_ids=available,
+    ), "default_active"
+
+
+def resolve_active_skill_ids(
+    config: Optional[object],
+    all_skills: Optional[Iterable[object]] = None,
+    *,
+    requested: Optional[Iterable[str]] = None,
+    regime: Optional[str] = None,
+    include_router_defaults: bool = True,
+) -> List[str]:
+    """Single definition of "active skills"; returns skill ids only."""
+    return resolve_active_skill_selection(
+        config,
+        all_skills,
+        requested=requested,
+        regime=regime,
+        include_router_defaults=include_router_defaults,
+    )[0]
 
 
 def get_primary_default_skill_id(

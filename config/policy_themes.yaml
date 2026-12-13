@@ -1,0 +1,93 @@
+# 政策催化赛道清单（人工维护）
+#
+# 用途：分析报告里标注「个股属于哪条政策赛道」，只做题材归属的事实陈述。
+# 约束：
+#   - 不产生买卖信号，不能替代业绩与估值验证；
+#   - 缺少业绩或订单验证的标的，报告必须标注「纯题材驱动」；
+#   - 匹配优先级：codes 精确命中 > keywords 命中（个股名称）。
+# level 取值：national（国家级）/ ministry（部委级）/ local（地方级）
+# 新增赛道或标的请手工维护，并同步更新 updated_at。
+version: 1
+updated_at: "2026-12-10"
+themes:
+  - id: robotics
+    name: 机器人
+    name_en: Robotics
+    level: national
+    catalyst: 国资委第四批创新联合体（2026-12，累计 32 个，重点布局机器人）
+    chain: 部件（减速器/伺服/丝杠/力与触觉传感器）+ 整机 + 场景落地
+    codes:
+      - "605488"
+    keywords:
+      - 机器人
+      - 减速器
+      - 伺服
+      - 丝杠
+      - 电子皮肤
+      - 灵巧手
+      - 力传感
+
+  - id: low_altitude
+    name: 低空经济
+    name_en: Low-altitude economy
+    level: national
+    catalyst: 国资委第四批创新联合体（2026-12，重点布局低空经济）
+    chain: 整机（eVTOL/无人机）+ 飞控与空管 + 运营场景
+    codes: []
+    keywords:
+      - 低空
+      - 无人机
+      - eVTOL
+      - 通航
+      - 飞控
+      - 空管
+
+  - id: quantum
+    name: 量子科技
+    name_en: Quantum technology
+    level: national
+    catalyst: 国资委第四批创新联合体（2026-12，重点布局量子科技）
+    chain: 量子通信 + 量子计算 + 量子测量
+    codes: []
+    keywords:
+      - 量子
+
+  - id: industrial_machine
+    name: 工业母机
+    name_en: Industrial machine tools
+    level: ministry
+    catalyst: 国资委第三批创新联合体（2024-06，累计 24 个）
+    chain: 数控机床 + 核心功能部件 + 精密加工
+    codes: []
+    keywords:
+      - 机床
+      - 数控
+      - 母机
+      - 精密机械
+
+  - id: core_component
+    name: 核心元器件与关键材料
+    name_en: Core components and materials
+    level: ministry
+    catalyst: 国资委第一、二批创新联合体（2019 起）
+    chain: 核心元器件 + 关键材料 + 供应链安全
+    codes: []
+    keywords:
+      - 材料
+      - 元器件
+      - 电子元件
+      - 特种材料
+
+  - id: domestic_demand
+    name: 扩大内需
+    name_en: Domestic demand expansion
+    level: ministry
+    catalyst: 设备更新与消费品以旧换新政策（持续推进）
+    chain: 设备更新 + 以旧换新 + 服务消费
+    codes: []
+    keywords:
+      - 以旧换新
+      - 设备更新
+      - 家电
+      - 家居
+      - 商贸零售

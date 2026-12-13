@@ -78,6 +78,10 @@ run.sh
 
 verify_*.py
 
+# 本地分析产物（架构图 / 分享包等一次性输出）
+/.trae-html-share-packages/
+/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+
 # ignore Claude workspace artifacts, but keep shared repo skills versioned
 .claude/*
 !.claude/skills/

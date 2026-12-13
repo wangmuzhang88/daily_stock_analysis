@@ -984,6 +984,7 @@ class NotificationService(
                     "",
                 ])
                 self._append_market_snapshot(report_lines, result)
+                self._append_factor_coverage(report_lines, result, report_language)
 
                 # 核心看点
                 if hasattr(result, 'key_points') and result.key_points:
@@ -1416,6 +1417,7 @@ class NotificationService(
                     ])
 
                 self._append_market_snapshot(report_lines, result)
+                self._append_factor_coverage(report_lines, result, report_language)
 
                 # ========== 数据透视 ==========
                 data_persp = dashboard.get('data_perspective', {}) if dashboard else {}
@@ -1992,6 +1994,7 @@ class NotificationService(
             lines.extend([excerpt, ""])
 
         self._append_market_snapshot(lines, result)
+        self._append_factor_coverage(lines, result, report_language)
 
         # 核心决策（一句话）
         one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
@@ -2170,6 +2173,114 @@ class NotificationService(
             ])
 
         lines.append("")
+
+    _FACTOR_COVERAGE_STATUS = {
+        "available": ("✅", "可用", "Available", "가능"),
+        "partial": ("⚠️", "部分", "Partial", "부분"),
+        "fallback": ("🔁", "降级源", "Fallback", "대체 소스"),
+        "estimated": ("📐", "估算", "Estimated", "추정"),
+        "stale": ("🕓", "过期", "Stale", "만료"),
+        "missing": ("❌", "缺失", "Missing", "누락"),
+        "not_supported": ("🚫", "不支持", "Not supported", "미지원"),
+        "fetch_failed": ("❌", "取数失败", "Fetch failed", "조회 실패"),
+    }
+    _FACTOR_COVERAGE_LEVEL = {
+        "good": ("完整", "Good", "양호"),
+        "usable": ("可用", "Usable", "사용 가능"),
+        "limited": ("有限", "Limited", "제한적"),
+        "poor": ("较差", "Poor", "취약"),
+    }
+    _FACTOR_COVERAGE_TEXT = {
+        "zh": {
+            "heading": "因子覆盖度",
+            "quality": "数据完整度",
+            "domain": "因子域",
+            "status": "状态",
+            "detail": "说明",
+            "source": "来源",
+        },
+        "en": {
+            "heading": "Factor Coverage",
+            "quality": "Data completeness",
+            "domain": "Factor",
+            "status": "Status",
+            "detail": "Detail",
+            "source": "source",
+        },
+        "ko": {
+            "heading": "팩터 커버리지",
+            "quality": "데이터 완성도",
+            "domain": "팩터",
+            "status": "상태",
+            "detail": "설명",
+            "source": "출처",
+        },
+    }
+
+    def _append_factor_coverage(
+        self,
+        lines: List[str],
+        result: AnalysisResult,
+        report_language: Optional[str] = None,
+    ) -> None:
+        """Append the per-stock factor coverage table built from the context pack."""
+        overview = getattr(result, "analysis_context_pack_overview", None)
+        if not isinstance(overview, dict):
+            return
+        blocks = overview.get("blocks")
+        if not isinstance(blocks, list) or not blocks:
+            return
+
+        language = str(report_language or self._get_report_language(result) or "zh").strip().lower()
+        if language not in self._FACTOR_COVERAGE_TEXT:
+            language = "en"
+        text = self._FACTOR_COVERAGE_TEXT[language]
+        lang_index = {"zh": 1, "en": 2, "ko": 3}[language]
+
+        lines.extend([f"### 🧩 {text['heading']}", ""])
+
+        quality = overview.get("data_quality") if isinstance(overview.get("data_quality"), dict) else {}
+        score = quality.get("overall_score")
+        level = str(quality.get("level") or "").strip().lower()
+        if isinstance(score, int) and not isinstance(score, bool):
+            level_text = ""
+            level_entry = self._FACTOR_COVERAGE_LEVEL.get(level)
+            if level_entry:
+                level_text = f" · {level_entry[lang_index - 1]}"
+            lines.extend([f"**{text['quality']}**: {score} / 100{level_text}", ""])
+
+        lines.extend([
+            f"| {text['domain']} | {text['status']} | {text['detail']} |",
+            "|------|------|------|",
+        ])
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            status = str(block.get("status") or "").strip().lower()
+            status_entry = self._FACTOR_COVERAGE_STATUS.get(status)
+            if status_entry is None:
+                continue
+            icon, zh_status, en_status, ko_status = status_entry
+            status_text = (zh_status, en_status, ko_status)[lang_index - 1]
+            label = str(block.get("label") or block.get("key") or "-").strip() or "-"
+            lines.append(f"| {label} | {icon} {status_text} | {self._factor_coverage_detail(block, text)} |")
+        lines.append("")
+
+    @staticmethod
+    def _factor_coverage_detail(block: Dict[str, Any], text: Dict[str, str]) -> str:
+        """Pick the most informative short reason for one coverage row."""
+        for key in ("missing_reasons", "warnings"):
+            values = block.get(key)
+            if not isinstance(values, list):
+                continue
+            reasons = [str(item).strip() for item in values if str(item or "").strip()]
+            if reasons:
+                unique = list(dict.fromkeys(reasons))
+                return "、".join(unique)[:60]
+        source = str(block.get("source") or "").strip()
+        if source:
+            return f"{text['source']}: {source}"[:60]
+        return "—"
 
     _CURRENCY_SUFFIX = {
         "USD": "美元",

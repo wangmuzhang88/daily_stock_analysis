@@ -18,6 +18,27 @@ class MainPortfolioTest(unittest.TestCase):
 
         self.assertEqual(args.portfolio, "futu")
 
+    def test_parse_arguments_accepts_tzzb_portfolio(self):
+        with patch.object(sys, "argv", ["main.py", "--portfolio", "TZZB"]):
+            args = main.parse_arguments()
+
+        self.assertEqual(args.portfolio, "tzzb")
+
+    def test_resolve_portfolio_stock_codes_uses_tzzb_loader(self):
+        args = SimpleNamespace(portfolio="tzzb")
+        with patch(
+            "src.services.tzzb_portfolio_sync.load_tzzb_stock_codes",
+            return_value=["560780", "600685"],
+        ) as loader, patch.object(
+            main,
+            "resolve_index_stock_code_for_analysis",
+            side_effect=AssertionError("broker codes must not be remapped"),
+        ):
+            result = main._resolve_portfolio_stock_codes(args)
+
+        self.assertEqual(result, ["560780", "600685"])
+        loader.assert_called_once_with(allow_interactive_auth=True)
+
     def test_resolve_portfolio_stock_codes_uses_futu_loader(self):
         args = SimpleNamespace(portfolio="futu")
         with patch(

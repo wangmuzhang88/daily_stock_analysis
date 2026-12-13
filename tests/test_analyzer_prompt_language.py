@@ -259,5 +259,23 @@ class EnglishAnalyzeMessagesTestCase(unittest.TestCase):
         self.assertIn("### Output language requirements (highest priority)", captured["user"])
 
 
+class StructuralThemePolicyTest(unittest.TestCase):
+    """The user's structural investment themes must ship with the baseline policy."""
+
+    def test_chinese_policy_includes_structural_themes(self):
+        for theme in ("国产替代", "科技自主", "扩大内需"):
+            self.assertIn(theme, CORE_TRADING_SKILL_POLICY_ZH)
+
+    def test_chinese_policy_keeps_risk_control_baseline(self):
+        for section in ("严进策略", "趋势交易", "买点偏好"):
+            self.assertIn(section, CORE_TRADING_SKILL_POLICY_ZH)
+        self.assertIn("不得突破", CORE_TRADING_SKILL_POLICY_ZH)
+
+    def test_english_policy_includes_structural_themes(self):
+        for theme in ("Import substitution", "Technological self-reliance", "Domestic demand expansion"):
+            self.assertIn(theme, CORE_TRADING_SKILL_POLICY_EN)
+        self.assertEqual(_cjk_chars(CORE_TRADING_SKILL_POLICY_EN), "")
+
+
 if __name__ == "__main__":
     unittest.main()

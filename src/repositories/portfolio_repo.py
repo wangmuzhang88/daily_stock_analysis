@@ -446,6 +446,68 @@ class PortfolioRepository:
         session.flush()
         return True
 
+    def delete_trades_by_uid_prefix_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        uid_prefix: str,
+    ) -> int:
+        """Delete broker-synced trades of one account identified by uid prefix."""
+
+        rows = list(
+            session.execute(
+                select(PortfolioTrade).where(
+                    and_(
+                        PortfolioTrade.account_id == account_id,
+                        PortfolioTrade.trade_uid.like(f"{uid_prefix}%"),
+                    )
+                )
+            ).scalars()
+        )
+        if not rows:
+            return 0
+        self._invalidate_account_cache_in_session(
+            session=session,
+            account_id=account_id,
+            from_date=min(row.trade_date for row in rows),
+        )
+        for row in rows:
+            session.delete(row)
+        session.flush()
+        return len(rows)
+
+    def delete_cash_ledger_by_note_prefix_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        note_prefix: str,
+    ) -> int:
+        """Delete broker-synced cash entries of one account identified by note prefix."""
+
+        rows = list(
+            session.execute(
+                select(PortfolioCashLedger).where(
+                    and_(
+                        PortfolioCashLedger.account_id == account_id,
+                        PortfolioCashLedger.note.like(f"{note_prefix}%"),
+                    )
+                )
+            ).scalars()
+        )
+        if not rows:
+            return 0
+        self._invalidate_account_cache_in_session(
+            session=session,
+            account_id=account_id,
+            from_date=min(row.event_date for row in rows),
+        )
+        for row in rows:
+            session.delete(row)
+        session.flush()
+        return len(rows)
+
     def delete_corporate_action_in_session(self, *, session: Any, action_id: int) -> bool:
         row = session.execute(
             select(PortfolioCorporateAction).where(PortfolioCorporateAction.id == action_id).limit(1)

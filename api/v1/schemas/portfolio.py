@@ -261,6 +261,25 @@ class PortfolioImportBrokerListResponse(BaseModel):
     brokers: List[PortfolioImportBrokerItem] = Field(default_factory=list)
 
 
+class PortfolioTzzbSyncResponse(BaseModel):
+    """Result of syncing 同花顺投资账本 holdings into the local ledger."""
+
+    account_id: int
+    account_name: str
+    fund_key: str
+    last_sync_time: Optional[str] = None
+    stale: bool = False
+    warnings: List[str] = Field(default_factory=list)
+    holding_count: int = 0
+    symbols: List[str] = Field(default_factory=list)
+    available_funds: float = 0.0
+    total_market_value: float = 0.0
+    total_asset: float = 0.0
+    replaced_trade_count: int = 0
+    replaced_cash_count: int = 0
+    limitations: List[str] = Field(default_factory=list)
+
+
 class PortfolioFxRefreshResponse(BaseModel):
     as_of: str
     account_count: int

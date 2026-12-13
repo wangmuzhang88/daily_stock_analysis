@@ -31,6 +31,7 @@ from src.services.run_diagnostics import (
     record_notification_run,
 )
 from src.schemas.market_light import MARKET_LIGHT_REGIONS
+from src.services.prev_analysis_evaluator import build_prev_analysis_evaluation
 from src.utils.market_review_region import (
     MARKET_REVIEW_REGION_ORDER,
     normalize_market_review_region_lenient,
@@ -840,6 +841,16 @@ def _persist_market_review_history(
         )
 
         db = DatabaseManager.get_instance()
+        context_snapshot.update(
+            build_prev_analysis_evaluation(
+                db=db,
+                code=MARKET_REVIEW_HISTORY_CODE,
+                report_type=MARKET_REVIEW_REPORT_TYPE,
+                current_query_id=history_query_id,
+                current_payload=market_review_payload,
+                region=region,
+            )
+        )
         saved_history_id = db.save_analysis_history(
             result=result,
             query_id=history_query_id,

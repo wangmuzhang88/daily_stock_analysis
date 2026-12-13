@@ -442,6 +442,23 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 
 回滚 P8 只需 revert 文档、配置说明和 Web 文案改动；没有数据库迁移或用户数据清理。回滚早期 Phase 时，已创建的持久化规则不会自动删除，按下方 Phase 回滚说明处理。
 
+## 报告页一键加入预警
+
+个股报告的「狙击点位」卡片提供「一键加入预警」入口，把报告中的数字点位批量写成 `single_symbol` + `price_cross` 规则：
+
+| 报告字段 | 方向 | 触发含义 | 严重级别 |
+| --- | --- | --- | --- |
+| `ideal_buy` 理想买入 | `below` | 回踩到买点 | info |
+| `secondary_buy` 次选买入 | `below` | 回踩到次选买点 | info |
+| `stop_loss` 止损位 | `below` | 跌破止损 | warning |
+| `take_profit` 目标价 | `above` | 触及目标 | info |
+
+- 规则名格式为“股票名 点位名 价格”，默认 `enabled=true`，冷却沿用后端默认策略。
+- 点击后先弹确认框列出待创建点位；非数字、空值文本会被跳过，按钮置灰。
+- 创建前会按 `target + alert_type=price_cross + direction + price` 查重，已存在的点位计为“跳过”，不重复创建。
+- 结果以「已创建 / 已存在跳过 / 失败」计数回显；接口异常只提示失败，不影响报告展示。
+- 未配置 `NOTIFICATION_ALERT_CHANNELS` 时规则仍会创建，但触发后不会推送，需要另行配置通知渠道并重启。
+
 ## Phase 边界
 
 - P0：本文档、契约、存储评估和兼容测试。

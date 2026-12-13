@@ -38,6 +38,15 @@ from src.analyzer import (
     populate_decision_action_fields,
     stabilize_decision_with_structure,
 )
+from src.services.market_data_quality import (
+    DataQualityContext,
+    DataQualityStatus,
+    check_market_data_quality,
+)
+from src.services.prev_analysis_evaluator import (
+    build_prev_analysis_evaluation,
+    build_previous_report_context,
+)
 from src.notification import NotificationService, NotificationChannel
 from src.schemas.decision_action import normalize_decision_action
 from src.report_language import (
@@ -50,6 +59,8 @@ from src.report_language import (
     normalize_report_language,
 )
 from src.search_service import SearchService
+from src.services.strategy_signal_context import build_strategy_signal_summary
+from src.services.policy_theme_context import build_policy_theme_summary
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
 from src.analysis_context_pack_overview import render_analysis_context_pack_overview
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
@@ -73,6 +84,10 @@ from src.services.daily_market_context import (
     format_daily_market_context_prompt_section,
 )
 from src.services.social_sentiment_service import SocialSentimentService
+from src.services.last30days_social_service import Last30DaysSocialService
+from src.services.retail_sentiment_service import RetailSentimentService
+from src.services.sector_flow_service import SectorFlowService
+from src.services.tdx_intel_service import TdxIntelService
 from src.services.intelligence_service import IntelligenceService
 from src.services.market_hotspot_service import MarketHotspotService
 from src.services.analysis_context_builder import (
@@ -127,6 +142,9 @@ INDEX_SKIP_MODULES = frozenset({
     "lhb",
     "corporate_events",
 })
+
+# 这些阶段里实时行情仍是上一交易日的收盘数据，不能当作「当日」覆盖日线。
+_PRE_OPEN_MARKET_PHASES = frozenset({"premarket", "non_trading", "unknown"})
 
 
 def _share_image_payload(result: Any) -> Optional[Dict[str, Any]]:
@@ -351,6 +369,26 @@ class StockAnalysisPipeline:
             )
             self.social_sentiment_service = None
 
+        # 初始化散户情绪指数服务（仅 A 股，可选，默认关闭）
+        self.retail_sentiment_service = RetailSentimentService(config=self.config)
+
+        # 初始化板块资金动向服务（仅 A 股，可选，默认关闭）
+        self.sector_flow_service = SectorFlowService(config=self.config)
+
+        # 初始化 last30days 社媒舆情服务（A 股，可选，默认关闭）
+        self.last30days_social_service = Last30DaysSocialService(config=self.config)
+        if self.last30days_social_service.is_available:
+            logger.info("last30days 社媒舆情服务已启用（A 股）")
+
+        # 初始化通达信资讯补充服务（A 股 / 港股，可选，默认关闭）
+        try:
+            self.tdx_intel_service = TdxIntelService(config=self.config)
+            if self.tdx_intel_service.is_available:
+                logger.info("通达信资讯补充已启用")
+        except Exception as exc:
+            logger.warning("通达信资讯补充初始化失败，将跳过: %s", exc, exc_info=True)
+            self.tdx_intel_service = None
+
     def _emit_progress(self, progress: int, message: str) -> None:
         """Best-effort bridge from pipeline stages to task SSE progress."""
         callback = getattr(self, "progress_callback", None)
@@ -420,6 +458,9 @@ class StockAnalysisPipeline:
             if df is None or df.empty:
                 return False, "获取数据为空"
 
+            # 只记录数据质量，不改变取数、fallback、保存或后续分析结果。
+            self._log_market_data_quality(code, df)
+
             # 保存到数据库
             saved_count = self.db.save_daily_data(df, code, source_name)
             logger.info(f"{stock_name}({code}) 数据保存成功（来源: {source_name}，新增 {saved_count} 条）")
@@ -430,6 +471,26 @@ class StockAnalysisPipeline:
             error_msg = f"获取/保存数据失败: {str(e)}"
             logger.error(f"{stock_name}({code}) {error_msg}")
             return False, error_msg
+
+    def _log_market_data_quality(self, code: str, df: pd.DataFrame) -> None:
+        """记录日线数据质量；仅日志，不参与控制流或数值计算。"""
+
+        try:
+            report = check_market_data_quality(
+                df,
+                context=DataQualityContext(stock_code=code),
+            )
+        except Exception as exc:
+            logger.debug("[%s] 行情数据质量检查跳过: %s", code, exc)
+            return
+
+        if report.status in {DataQualityStatus.WARN, DataQualityStatus.FAIL}:
+            logger.warning(
+                "[%s] 行情数据质量 %s: %s",
+                code,
+                report.status.value,
+                "；".join(report.reasons),
+            )
     
     def analyze_stock(
         self,
@@ -748,6 +809,73 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"{stock_name}({code}) Social sentiment fetch failed: {e}")
 
+            # Step 4.6: 散户情绪指数（仅 A 股，可选，默认关闭）
+            if get_market_for_stock(normalize_stock_code(code)) == "cn":
+                try:
+                    retail_context = self.retail_sentiment_service.build_context_line()
+                    if retail_context:
+                        news_context = (
+                            f"{news_context}\n\n{retail_context}" if news_context else retail_context
+                        )
+                        logger.info(f"{stock_name}({code}) 散户情绪指数已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"{stock_name}({code}) 散户情绪指数注入失败: {e}")
+
+            # Step 4.7: 板块资金动向（仅 A 股，可选，默认关闭）
+            if get_market_for_stock(normalize_stock_code(code)) == "cn":
+                try:
+                    sector_context = self.sector_flow_service.build_context_line()
+                    if sector_context:
+                        news_context = (
+                            f"{news_context}\n\n{sector_context}" if news_context else sector_context
+                        )
+                        logger.info(f"{stock_name}({code}) 板块资金动向已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"{stock_name}({code}) 板块资金动向注入失败: {e}")
+
+            # Step 4.8: 通达信资讯补充（A 股 / 港股，可选，默认关闭）
+            tdx_intel_payload: Optional[Dict[str, Any]] = None
+            tdx_intel_service = getattr(self, "tdx_intel_service", None)
+            if tdx_intel_service is not None and tdx_intel_service.is_available:
+                try:
+                    tdx_intel_payload = tdx_intel_service.build_payload(
+                        code=normalize_stock_code(code),
+                        name=stock_name,
+                        market=("cn" if is_index else get_market_for_stock(normalize_stock_code(code))),
+                    )
+                    tdx_context = (
+                        tdx_intel_service.render_context(tdx_intel_payload)
+                        if tdx_intel_payload
+                        else ""
+                    )
+                    if tdx_context:
+                        news_context = (
+                            f"{news_context}\n\n{tdx_context}" if news_context else tdx_context
+                        )
+                        logger.info(f"{stock_name}({code}) 通达信资讯已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"{stock_name}({code}) 通达信资讯注入失败: {e}")
+
+            # Step 4.9: last30days 社媒舆情补充（仅 A 股，可选，默认关闭）
+            last30days_social_service = getattr(self, "last30days_social_service", None)
+            if (
+                last30days_social_service is not None
+                and last30days_social_service.is_available
+                and get_market_for_stock(normalize_stock_code(code)) == "cn"
+            ):
+                try:
+                    social_cn_context = last30days_social_service.build_context_line(
+                        code=normalize_stock_code(code),
+                        name=stock_name,
+                    )
+                    if social_cn_context:
+                        news_context = (
+                            f"{news_context}\n\n{social_cn_context}" if news_context else social_cn_context
+                        )
+                        logger.info(f"{stock_name}({code}) 社媒舆情已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"{stock_name}({code}) 社媒舆情注入失败: {e}")
+
             if persisted_intelligence_context:
                 news_context = (
                     f"{news_context}\n\n{persisted_intelligence_context}"
@@ -822,6 +950,25 @@ class StockAnalysisPipeline:
                 code=code,
                 query_id=query_id,
             )
+            # 把上一份同标的报告作为当天评分参考注入 prompt：
+            # 让模型维持/反转结论时给出可核对的一致性或反转依据。
+            _prev_price = getattr(realtime_quote, "price", None)
+            if not _prev_price:
+                _prev_price = (enhanced_context.get("today") or {}).get("close")
+            previous_report_context = build_previous_report_context(
+                db=self.db,
+                code=code,
+                current_query_id=query_id,
+                current_price=_prev_price,
+                report_language=report_language,
+            )
+            if previous_report_context:
+                analysis_context_pack_summary = (
+                    f"{analysis_context_pack_summary}\n\n{previous_report_context}"
+                    if analysis_context_pack_summary
+                    else previous_report_context
+                )
+
             llm_progress_state = {"last_progress": 64}
 
             def _on_llm_stream(chars_received: int) -> None:
@@ -953,8 +1100,17 @@ class StockAnalysisPipeline:
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
+                        tdx_intel=tdx_intel_payload,
                     )
                     result.diagnostic_context_snapshot = context_snapshot
+                    context_snapshot.update(
+                        build_prev_analysis_evaluation(
+                            db=self.db,
+                            code=result.code,
+                            report_type=report_type.value,
+                            current_query_id=query_id,
+                        )
+                    )
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -1099,7 +1255,18 @@ class StockAnalysisPipeline:
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        # 盘前/休市阶段实时行情仍是上一交易日收盘，覆盖 today 会把旧数据标成当日。
+        phase_now = ""
+        if isinstance(market_phase_context, dict):
+            phase_now = str(market_phase_context.get("phase") or "").strip().lower()
+        realtime_override_allowed = phase_now not in _PRE_OPEN_MARKET_PHASES
+        if realtime_quote and trend_result and trend_result.ma5 > 0 and not realtime_override_allowed:
+            logger.info(
+                "[%s] 市场阶段=%s，实时行情不覆盖当日，沿用最近交易日日线",
+                enhanced.get("code") or "",
+                phase_now,
+            )
+        if realtime_quote and trend_result and trend_result.ma5 > 0 and realtime_override_allowed:
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
@@ -1109,6 +1276,15 @@ class StockAnalysisPipeline:
                 market_today = get_market_now(
                     get_market_for_stock(normalize_stock_code(enhanced.get('code', '')))
                 ).date().isoformat()
+                # 实时行情已跨入新交易日时，上一根日线才是真正的昨收；
+                # 否则 prev_close 会停留在更早的交易日，与实时涨跌幅自相矛盾。
+                orig_today_date = orig_today.get('date')
+                if hasattr(orig_today_date, 'isoformat'):
+                    orig_today_date = orig_today_date.isoformat()
+                orig_today_date = str(orig_today_date or '').strip()
+                if orig_today and orig_today_date and orig_today_date != market_today:
+                    enhanced['yesterday'] = dict(orig_today)
+                    yesterday_close = orig_today.get('close')
                 source = getattr(realtime_quote, 'source', None)
                 source_name = getattr(source, 'value', source)
                 source_name = str(source_name) if source_name is not None else 'unknown'
@@ -1548,6 +1724,56 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"[{code}] Agent mode: social sentiment fetch failed: {e}")
 
+            # Agent path: 散户情绪指数同样通过 news_context 注入（仅 A 股，可选）
+            if ("cn" if is_index else get_market_for_stock(normalize_stock_code(code))) == "cn":
+                try:
+                    retail_context = self.retail_sentiment_service.build_context_line()
+                    if retail_context:
+                        existing = initial_context.get("news_context")
+                        initial_context["news_context"] = (
+                            f"{existing}\n\n{retail_context}" if existing else retail_context
+                        )
+                        logger.info(f"[{code}] Agent mode: 散户情绪指数已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"[{code}] Agent mode: 散户情绪指数注入失败: {e}")
+
+            # Agent path: 板块资金动向同样通过 news_context 注入（仅 A 股，可选）
+            if ("cn" if is_index else get_market_for_stock(normalize_stock_code(code))) == "cn":
+                try:
+                    sector_context = self.sector_flow_service.build_context_line()
+                    if sector_context:
+                        existing = initial_context.get("news_context")
+                        initial_context["news_context"] = (
+                            f"{existing}\n\n{sector_context}" if existing else sector_context
+                        )
+                        logger.info(f"[{code}] Agent mode: 板块资金动向已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"[{code}] Agent mode: 板块资金动向注入失败: {e}")
+
+            # Agent path: 通达信资讯补充同样通过 news_context 注入（A 股 / 港股，可选）
+            tdx_intel_payload: Optional[Dict[str, Any]] = None
+            tdx_intel_service = getattr(self, "tdx_intel_service", None)
+            if tdx_intel_service is not None and tdx_intel_service.is_available:
+                try:
+                    tdx_intel_payload = tdx_intel_service.build_payload(
+                        code=normalize_stock_code(code),
+                        name=stock_name,
+                        market=("cn" if is_index else get_market_for_stock(normalize_stock_code(code))),
+                    )
+                    tdx_context = (
+                        tdx_intel_service.render_context(tdx_intel_payload)
+                        if tdx_intel_payload
+                        else ""
+                    )
+                    if tdx_context:
+                        existing = initial_context.get("news_context")
+                        initial_context["news_context"] = (
+                            f"{existing}\n\n{tdx_context}" if existing else tdx_context
+                        )
+                        logger.info(f"[{code}] Agent mode: 通达信资讯已注入 news_context")
+                except Exception as e:
+                    logger.warning(f"[{code}] Agent mode: 通达信资讯注入失败: {e}")
+
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
@@ -1594,6 +1820,58 @@ class StockAnalysisPipeline:
             if analysis_context_pack_summary:
                 initial_context["analysis_context_pack_summary"] = analysis_context_pack_summary
 
+            # 策略机械判定：Agent 模式与普通模式共用同一段落，公式结论只作为并列参考。
+            strategy_signals_summary = build_strategy_signal_summary(
+                code,
+                context=initial_context,
+                report_language=normalize_report_language(
+                    getattr(self.config, "report_language", "zh")
+                ),
+            )
+            if strategy_signals_summary:
+                analysis_context_pack_summary = (
+                    f"{analysis_context_pack_summary}\n{strategy_signals_summary}"
+                    if analysis_context_pack_summary
+                    else strategy_signals_summary
+                )
+                initial_context["analysis_context_pack_summary"] = analysis_context_pack_summary
+
+            # 政策催化赛道：人工维护清单，只作题材归属事实，不改变买卖结论。
+            policy_theme_summary = build_policy_theme_summary(
+                code,
+                stock_name=stock_name,
+                report_language=normalize_report_language(
+                    getattr(self.config, "report_language", "zh")
+                ),
+            )
+            if policy_theme_summary:
+                analysis_context_pack_summary = (
+                    f"{analysis_context_pack_summary}\n{policy_theme_summary}"
+                    if analysis_context_pack_summary
+                    else policy_theme_summary
+                )
+                initial_context["analysis_context_pack_summary"] = analysis_context_pack_summary
+                logger.info("[%s] 已注入政策催化赛道", code)
+
+            # 上一份同标的报告作为当天评分参考（Agent 与普通模式共用同一段落）。
+            _prev_price = getattr(realtime_quote, "price", None)
+            if not _prev_price:
+                _prev_price = (initial_context.get("today") or {}).get("close")
+            previous_report_context = build_previous_report_context(
+                db=self.db,
+                code=code,
+                current_query_id=query_id,
+                current_price=_prev_price,
+                report_language=report_language,
+            )
+            if previous_report_context:
+                existing_pack = initial_context.get("analysis_context_pack_summary") or ""
+                initial_context["analysis_context_pack_summary"] = (
+                    f"{existing_pack}\n\n{previous_report_context}"
+                    if existing_pack
+                    else previous_report_context
+                )
+
             # 运行 Agent
             if report_language in ("en", "ko"):
                 message = f"Analyze stock {code} ({stock_name}) and return the full decision dashboard JSON."
@@ -1633,6 +1911,30 @@ class StockAnalysisPipeline:
                 query_id,
                 trend_result=trend_result,
             )
+
+            # Agent 模式不经过 analyzer 的普通路径，这里补全当日行情快照，
+            # 否则飞书/仪表盘推送会缺少「当前价格、涨跌幅、量比」等基本情况。
+            # 快照必须基于 today/yesterday/realtime 结构，直接传 initial_context 会全为 N/A。
+            if result is not None and not getattr(result, "market_snapshot", None):
+                try:
+                    snapshot_context = self._get_analysis_context_with_market_fallback(
+                        code, analysis_target=analysis_target
+                    ) or {}
+                    snapshot_context = self._enhance_context(
+                        snapshot_context,
+                        realtime_quote,
+                        chip_data,
+                        trend_result,
+                        stock_name,
+                        fundamental_context,
+                        market_phase_context=market_phase_context,
+                        portfolio_context=portfolio_context,
+                    )
+                    result.market_snapshot = self.analyzer._build_market_snapshot(
+                        snapshot_context
+                    )
+                except Exception as exc:  # noqa: BLE001 - 快照失败不影响分析结果
+                    logger.warning("Agent 模式补全行情快照失败: %s", exc)
 
             # 三态计数取自 Agent 实际消费的搜索工具结果：渠道不可用为 None（未执行
             # 检索），渠道可用则从 0 起步、拿到多少算多少。
@@ -1874,9 +2176,18 @@ class StockAnalysisPipeline:
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
+                        tdx_intel=tdx_intel_payload,
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
                     agent_context_snapshot["stock_name"] = resolved_stock_name
+                    agent_context_snapshot.update(
+                        build_prev_analysis_evaluation(
+                            db=self.db,
+                            code=result.code,
+                            report_type=report_type.value,
+                            current_query_id=query_id,
+                        )
+                    )
                     saved_history_id = self.db.save_analysis_history(
                         result=result,
                         query_id=query_id,
@@ -2820,6 +3131,7 @@ class StockAnalysisPipeline:
         news_result_count: Optional[int] = None,
         analysis_context_pack_overview: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
+        tdx_intel: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         构建分析上下文快照
@@ -2841,6 +3153,8 @@ class StockAnalysisPipeline:
             snapshot["analysis_context_pack_overview"] = analysis_context_pack_overview
         if market_phase_summary is not None:
             snapshot[MARKET_PHASE_SUMMARY_KEY] = market_phase_summary
+        if tdx_intel:
+            snapshot["tdx_intel"] = tdx_intel
         diagnostic_snapshot = current_diagnostic_snapshot()
         if diagnostic_snapshot is not None:
             snapshot["diagnostics"] = diagnostic_snapshot

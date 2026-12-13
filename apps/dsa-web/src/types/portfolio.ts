@@ -329,6 +329,23 @@ export interface PortfolioImportBrokerListResponse {
   brokers: PortfolioImportBrokerItem[];
 }
 
+export interface PortfolioTzzbSyncResponse {
+  accountId: number;
+  accountName: string;
+  fundKey: string;
+  lastSyncTime?: string | null;
+  stale: boolean;
+  warnings: string[];
+  holdingCount: number;
+  symbols: string[];
+  availableFunds: number;
+  totalMarketValue: number;
+  totalAsset: number;
+  replacedTradeCount: number;
+  replacedCashCount: number;
+  limitations: string[];
+}
+
 export interface PortfolioFxRefreshResponse {
   asOf: string;
   accountCount: number;

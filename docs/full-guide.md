@@ -840,6 +840,32 @@ OpenD 默认地址为 `127.0.0.1:11111`，可用 `FUTU_OPEND_HOST` / `FUTU_OPEND
 
 若同时传入 `--stocks`，Futu 持仓优先；定时模式会在每轮执行前重新读取真实持仓，而不是复用启动时快照。若没有符合条件的 Futu 持仓，本轮会跳过个股分析且不会回退到 `STOCK_LIST`；已启用的大盘复盘仍按原配置执行，大盘复盘也未请求时不会刷新股票索引或构造分析管线，已启用的自动回测仍作为独立步骤执行。单次 CLI 仅在 SDK、OpenD、账户发现、持仓读取或证券分类等持仓解析边界失败时返回非零退出码；持仓解析成功后的交易日历、分析管线和报告异常仍沿用原分析流程的记录与容错语义。已启动服务与定时调度会记录持仓导入错误并继续运行。该能力只读取账户和持仓，不执行下单、改单、撤单或交易解锁。现有分析日志会记录本轮股票代码，但不会记录账户 ID、持仓数量、成本或资金；分享运行日志前请按需脱敏。
 
+### 同花顺「投资账本」持仓（MCP）
+
+投资账本提供官方 MCP 服务（`https://tzzb.10jqka.com.cn/mcp`），本项目以只读方式接入，提供两个入口：
+
+```bash
+python main.py --portfolio tzzb        # 用投资账本持仓覆盖 --stocks/STOCK_LIST
+```
+
+Web 持仓页另有「从投资账本同步」按钮（对应 `POST /api/v1/portfolio/imports/tzzb/sync`），把持仓与可用资金写入本地账本。
+
+**授权**：首次使用会在本机启动 `127.0.0.1` 回调并自动打开浏览器完成 OAuth 2.1（authorization code + PKCE，动态客户端注册）。token 缓存在 `~/.dsa/tzzb_mcp_token.json`（仓库外，权限 0600），可用 `TZZB_MCP_TOKEN_PATH` 覆盖。上游 token 策略比较苛刻：`access_token` 有效期约 5 分钟（`expires_in`=299），`refresh_token` 为**单次使用**（每次刷新都会轮换）且寿命只有十几分钟（实测 760 秒仍可用，约 13 分钟后失效）。因此持续使用时会靠 refresh 不断续期，但闲置超过该窗口后必须在本机重新执行一次 `python main.py --portfolio tzzb` 授权；Web/API 侧不会弹出浏览器，只会返回 4xx 并提示重新授权。由于 refresh_token 单次使用，服务进程与 CLI 同时刷新时可能有一方拿到 `invalid_grant`，此时客户端会读取 token 缓存并复用对端刚轮换出的 `access_token`。
+
+**数据新鲜度**：MCP 只反映「投资账本 PC 端最后一次同步」的快照，`lastSyncTime` 是唯一新鲜度依据，不是券商实时推送。`TZZB_MCP_MAX_SYNC_AGE_MINUTES`（默认 1440）用于判定是否过期：超阈值或 `lastSyncTime` 缺失时同步结果会带 `stale=true` 与 `warnings`，前端以「数据未同步」提示；设为 `0` 关闭该检查。CLI 与同步动作本身不因过期而中断，只提示。
+
+**落库语义**（`--portfolio tzzb` 只读不落库，Web 同步才写账本）：同步目标是一个 `broker=tzzb` 的账户，名称形如 `投资账本·<投资账本账户名>`。由于上游只提供当前持仓快照、不提供历史成交流水，每只持仓以一条 `trade_uid=tzzb:<fundKey>:<code>` 的期初买入记录表示（数量=持仓数量，价格=持仓成本价），资金侧以一条 `tzzb:opening_balance` 入金记录表示（金额=可用资金+持仓成本），因此 replay 出的 `total_cash` 等于投资账本可用资金。重复同步会先删除本账户下所有 `tzzb:` 前缀记录再整体重写，所以同一快照不会重复累计；投资账本账户名变更时会复用已有 `broker=tzzb` 账户。该账户不包含历史已实现盈亏，成本口径是投资账本给出的持仓均价，请勿在同一账户上再手工录入交易，以免与同步记录叠加。
+
+**配置项**：`TZZB_MCP_URL`、`TZZB_MCP_AS_BASE`、`TZZB_MCP_TOKEN_PATH`、`TZZB_MCP_MAX_SYNC_AGE_MINUTES`、`TZZB_MCP_ACCOUNT_ID`（多股票账户时指定 `fundKey`）、`TZZB_MCP_USE_SYSTEM_PROXY`（默认 `false` 直连）。上游 15 个工具全部为只读查询，本项目不会向投资账本写入任何数据。Error 语义：未授权返回 400 并提示先执行 `python main.py --portfolio tzzb`；上游网络/协议失败返回 502。
+
+### 上一份报告作为评分参考
+
+当天生成个股报告时，会把**同一标的上一份已落库报告**压缩成一段上下文注入 prompt，作为当天评分的参考依据之一：上次结论、评分、趋势、关键价位（买入/止损/目标）、摘要，以及「上次报告价 → 今日价」的涨跌。默认注入最近 7 天内的报告（窗口可用 `PREV_REPORT_CONTEXT_MAX_DAYS` 调整，取值 1-365，非法值回退默认并告警）；超出该窗口、标的不一致、或上一份属于大盘复盘的记录都不会注入。
+
+注入时会同时给出评分约束：维持同一结论需说明维持理由；方向反转需列出触发反转的具体新信号；上次止损/目标已被走势验证时必须在摘要中点明并据此修正评分。该上下文同时进入普通模式与 Agent 模式，任一环节异常都 fail-open（不注入、不阻断报告）。开关为 `PREV_REPORT_CONTEXT_ENABLED`（默认开启，设为 `false` 关闭）。
+
+> 命令行传股票代码时建议加引号或显式前缀（如 `--stocks "002922"`、`--stocks sz002922`）。PowerShell 会把未加引号的 `002922` 当整数传成 `2922`，入口现在会直接拒绝 4 位裸数字代码并提示修正，而不是把它当港股静默分析。
+
 ---
 
 ## 定时任务配置
@@ -1697,6 +1723,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 - 🧪 **选股任务可恢复** - 选股实现参考 AlphaSift；页面提交后台任务后轮询快照、候选上下文、LLM 重排和最终增强等阶段，切换页面再返回会恢复当前任务进度或最终结果；热点榜单刷新可与选股同时进行，详情在选中题材后按需加载，成分股会并行尝试东方财富与同花顺，也可主动复用 DSA 搜索服务补充近期消息；5 分钟内重复选股默认复用最近成功快照；每次运行可在分差有界的近分池中生成不同组合，明显领先候选仍受保护，硬过滤、风险约束和评分不受影响
 - 🗂️ **大盘复盘任务可见性** - 首页触发大盘复盘后会返回 `task_id` 并轮询 `GET /api/v1/analysis/status/{task_id}`，在进行中/完成/失败场景给出可见反馈，失败时直接透出报错内容
 - 🗂️ **市场复盘历史独立入口** - 大盘复盘历史通过专用入口与普通个股历史隔离；建议通过 `stock_code=MARKET` + `report_type=market_review` 直接查询与回放大盘复盘记录
+- 🔥 **市场热度聚合** - `GET /api/v1/market/heat?limit=20` 返回人气榜 Top N（东财人气榜 / 飙升榜 / 雪球关注榜多源降级，进程内缓存 5 分钟），并交叉标注是否持仓、持仓数量与该股最近一次操作建议；热榜整体不可用时返回 `status=unavailable` 并由页面展示降级提示，单项失败只降级对应列（`warnings` 说明缺口）；板块归属需要个股→板块映射，本期不提供
 - 🧾 **市场复盘历史可复用** - 大盘复盘任务会持久化到分析历史，`report_type` 为 `market_review`，可直接通过历史列表/详情打开对应 Markdown 或详情页，不会重新触发分析重算
 - 🧭 **市场位置卡片** - A 股普通分析报告会展示市场题材层和个股位置层，区分大盘主线、主关联题材、题材阶段、个股位置和缺失证据
 - 🧩 **输入数据块可见** - 普通分析报告会在历史详情、同步响应和 completed 任务状态中返回低敏 `AnalysisContextPack` overview，Web 报告页在策略点位和资讯之后默认折叠展示数据块状态、来源、缺失原因和降级摘要
@@ -1768,6 +1795,12 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 说明：`POST /api/v1/analysis/market-review` 的任务状态与历史持久化都会包含 `market_review_payload`：其中 `region` 是本次实际执行的 canonical 市场字符串，另含 `market_scope`、`color_scheme`、`sections`、`sectors`、`concepts`、`news`、`market_light`、`indices` 等结构化字段；多市场结果按区域保存在 `markets`。Web 端 Markdown 渲染、历史详情和分享图片会复用该结构化字段；若结构化字段为空或仅有部分字段则按字段回退到原始 Markdown。
 > 说明：运行流快照接口返回 `lanes/nodes/edges/events/summary` 统一契约。active task 缺少 diagnostics 时返回 skeleton flow；若任务 SSE 已收到真实 `flow_event`，快照会包含最近增量事件。completed history 优先使用 `context_snapshot.diagnostics` 与 `analysis_context_pack_overview` 构建完整拓扑。`cancel_requested/cancelled` 是合法状态，不会映射为 failed。
 > 说明：`market_review_payload` 中的 `breadth` 仅在行情宽度数据真实可用时下发；当美股/港股或接口暂不可用时不下发该字段。前端显示层需按“字段缺失”降级为“暂无数据”而不是展示 0。
+> 说明：A 股大盘复盘可选下发 `retail_sentiment_index`（0-100 散户情绪指数，含分档、关注度/极端度、买入与卖出指数、ETF 分项），仅当 `RETAIL_SENTIMENT_ENABLED=true` 且人气榜数据可用时存在；开关关闭或取数失败时字段缺失，前端按“不渲染卡片”降级，不使用模拟数据。该指数与个股 `sentimentScore`（LLM 情绪评分）语义无关。
+> 说明：当 `RETAIL_SENTIMENT_TEXT_ENABLED=true` 时，同一字段下追加 `text_component`（规则版四维文本分量）：`score`（0-100）、`status`（`ok|degraded|insufficient_sample`）、`coverage`、`sample_size`、`dimensions`（`retail_ratio` 40 / `signal_strength` 25 / `extremity` 20 / `purity` 15，缺失维度按剩余权重归一化）、`stance_distribution`、`sources`、`divergence` 与 `warnings`。有效条目少于 8 条时只返回 `insufficient_sample`、不改写主指数；`coverage >= 0.6` 且 `status=ok` 时按 `RETAIL_SENTIMENT_TEXT_WEIGHT`（默认 0.2，上限 0.3）合成进 `index`，并回写分档与买入/卖出指数。文本分量只使用大盘复盘已抓取的新闻/讨论条目，不抓取社交平台。
+> 说明：A 股大盘复盘可选下发 `sector_fund_flow`（板块资金动向：`trade_date`、`unit=亿元`、`times` 分钟时间轴、`series` 前 N 板块分钟累计主力净流入、`ranking.top/bottom` 净流入前/后 N 板块），仅当 `SECTOR_FLOW_ENABLED=true` 且板块资金流数据可用时存在；`series[].values` 与 `times` 等长，金额已换算为亿元，缺失分钟点沿用前值；板块清单或排行取不到、或所有板块分钟线为空时整块不下发，前端不渲染卡片。`SECTOR_FLOW_TOP_N` 控制条数（1-20，默认 10），`SECTOR_FLOW_WATCHLIST` 可指定只关注的板块（`名称:BK代码` 或 `BK代码`，逗号分隔）。当 `SECTOR_FLOW_ENABLED=true` 但数据源不可用、`sector_fund_flow` 未下发时，payload 追加 `sector_fund_flow_status="unavailable"`，前端显示降级占位而不是隐藏整块；开关关闭时不写入该标记。
+> 说明：东财板块资金接口整体不可用时，`SECTOR_FLOW_FALLBACK_SOURCE=ths`（默认）会用同花顺数据中心行业 + 概念资金流排行构造降级快照：`status=fallback`、`mode=ranking`、`source=同花顺`，携带 `ranking.top/bottom`（当日净额）与 `cumulative.d5/d20`（5 日 / 20 日累计净额前 / 后 N），不含 `times`/`series`/`daily` 与板块个股明细；`warnings` 会写明降级原因与口径差异（同花顺为大单统计口径，与东财主力净流入口径不可跨源混算）。前端在缺少分时曲线时按排行列表渲染，而不是整块消失。设为 `SECTOR_FLOW_FALLBACK_SOURCE=none` 可关闭降级、保持「板块资金数据暂不可用」占位。
+> 说明：板块资金动向可选追加 `sector_fund_flow.daily`（`unit=亿元`、`dates` 近 60 个交易日升序、`series[].values` 与 `dates` 等长且缺失日记 `null`、`series[].top_stocks` 为该板块当日主力净流入 Top10 个股，含 `code/name/change_pct/net_inflow`）；仅在分钟曲线成功且日线可取时下发，日线整体取不到时字段缺失并在 `warnings` 追加提示，不影响当日曲线与 `status`；成分股取不到的板块省略 `top_stocks`，前端按“暂无个股数据”降级。前端「日线净流入」tab 提供「近1日 / 5日累计 / 20日累计」窗口切换：累计值由 `series[].values` 在前端滚动求和得出（窗口内存在 `null` 时该点记为 `null`），不改变后端字段契约。
+> 说明：个股报告与大盘复盘生成时会评估「上一份同标的报告」，把结果写入 `analysis_history.context_snapshot` 的 `prev_evaluation` 与 `recent_evaluations`，并通过历史详情 `details.context_snapshot` 原样返回（Web 端转 camelCase 为 `prevEvaluation` / `recentEvaluations`）。`prev_evaluation` 含 `score`（0-100）、`level`（`high|medium|low`）、`basis`（`full|direction_only`）、`direction`（命中与逐项明细）、`price`（理想买点/目标价/止损位触及状态）、`target`（预期/实际涨幅与 `progress`）、`window`（报告日后最多 5 个交易日）与 `penalties`；个股按方向 40 + 价位 35 + 目标 25 打分，无价位计划或大盘复盘无结构化点位目标时 `basis=direction_only` 只输出方向分。`recent_evaluations` 最多 10 条并按 `report_id` 去重。上一份报告缺失、窗口内无前向行情或评估异常时不写字段，前端卡片显示「暂无可评估数据」，不影响报告生成与推送。
 > 说明：该端点若返回 `task_id`，WebUI 会轮询 `GET /api/v1/analysis/status/{task_id}` 展示状态。状态为 `completed` 时给出完成提示（报告已生成并按配置推送），状态为 `failed` 时在前端错误区域显示 `error` 原因。
 > 说明：`GET /api/v1/history/{record_id}/diagnostics` 支持历史记录主键 ID 或 `query_id`，返回 `normal/degraded/failed/unknown` 摘要、关键链路组件和可复制的脱敏 `copy_text`；旧报告缺少诊断快照时返回 `unknown`，不影响报告读取。
 > 说明：`GET /api/v1/history` 的列表摘要可按 `stock_code` 分页查询同一股票历史，并返回趋势判断、分析摘要、模型名与分析时价格/涨跌幅等可选字段；旧记录缺少快照字段时返回空值。`created_at` 与 `/api/v1/history/stocks` 的 `last_analysis_time` 使用带服务器时区偏移的 ISO 8601 时间戳；日期筛选仍按服务器本地日期解释。Web 报告页的“历史趋势”抽屉复用该接口加载同股历史。

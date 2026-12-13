@@ -661,7 +661,12 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
 
         self.assertIsNotNone(result)
         run_context = executor.run.call_args.kwargs["context"]
-        self.assertNotIn("analysis_context_pack_summary", run_context)
+        # 上下文包生成失败时不得写入「分析上下文包」正文；其他独立注入段落
+        # （如策略机械判定）允许存在。
+        self.assertNotIn(
+            "分析上下文包摘要",
+            run_context.get("analysis_context_pack_summary") or "",
+        )
         self.assertIn(
             "AnalysisContextPack output generation failed for 600519 query_id=q-agent",
             "\n".join(logs.output),

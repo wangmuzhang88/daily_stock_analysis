@@ -350,6 +350,24 @@ def extract_market_structure_detail_field(
     return None
 
 
+def extract_tdx_intel_detail_field(
+    context_snapshot: Any,
+) -> Optional[Dict[str, Any]]:
+    """Extract the persisted 通达信资讯 payload from a context snapshot."""
+    snapshot_obj = parse_json_field(context_snapshot)
+    if not isinstance(snapshot_obj, dict):
+        return None
+
+    payload = parse_json_field(snapshot_obj.get("tdx_intel"))
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("schema_version") != "tdx-intel-v1":
+        return None
+    if not isinstance(payload.get("news"), list) and not isinstance(payload.get("reports"), list):
+        return None
+    return payload
+
+
 def normalize_signal_attribution_values(signal_attr: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """
     Normalize signal_attribution values in-place.

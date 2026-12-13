@@ -126,6 +126,68 @@ export interface ReportStrategy {
   takeProfit?: string;
 }
 
+/** Previous-analysis evaluation (persisted under contextSnapshot) */
+export type PriorEvaluationLevel = 'high' | 'medium' | 'low';
+export type PriorEvaluationBasis = 'full' | 'direction_only';
+export type PriorEvaluationExpectation = 'up' | 'down' | 'not_down' | 'not_up' | 'neutral';
+
+export interface PriorEvaluationDirectionItem {
+  name?: string;
+  expected?: PriorEvaluationExpectation | string;
+  changePct?: number | null;
+  hit?: boolean | null;
+}
+
+export interface PriorEvaluationDirection {
+  expected?: PriorEvaluationExpectation | string;
+  hit?: boolean | null;
+  detail?: PriorEvaluationDirectionItem[];
+}
+
+export interface PriorEvaluationPrice {
+  idealBuy?: number | null;
+  idealBuyHit?: boolean | null;
+  takeProfit?: number | null;
+  takeProfitHit?: boolean | null;
+  stopLoss?: number | null;
+  stopLossBreached?: boolean | null;
+}
+
+export interface PriorEvaluationTarget {
+  expectedPct?: number | null;
+  actualPct?: number | null;
+  progress?: number | null;
+}
+
+export interface PriorEvaluationWindow {
+  start?: string | null;
+  end?: string | null;
+  tradeDays?: number | null;
+}
+
+export interface PriorAnalysisEvaluation {
+  scope?: 'stock' | 'market_review';
+  reportId?: number | null;
+  reportDate?: string;
+  evaluatedAt?: string;
+  score?: number;
+  level?: PriorEvaluationLevel;
+  basis?: PriorEvaluationBasis;
+  direction?: PriorEvaluationDirection;
+  price?: PriorEvaluationPrice;
+  target?: PriorEvaluationTarget;
+  window?: PriorEvaluationWindow;
+  penalties?: string[];
+}
+
+export interface RecentEvaluation {
+  reportId?: number | null;
+  reportDate?: string;
+  score?: number;
+  directionHit?: boolean | null;
+  evaluatedAt?: string;
+}
+
 export interface RelatedBoard {
   name: string;
   code?: string;
@@ -274,6 +336,125 @@ export interface MarketReviewBreadth {
   turnoverUnit?: string;
 }
 
+export type RetailSentimentLevelCode = 'extreme_fear' | 'fear' | 'neutral' | 'greedy' | 'extreme_greed';
+
+export interface RetailSentimentHotStock {
+  rank?: number | null;
+  code?: string;
+  name?: string;
+  changePct?: number | null;
+}
+
+export interface RetailSentimentEtfItem {
+  code: string;
+  name?: string;
+  changePct?: number | null;
+  status?: 'ok' | 'unavailable' | string;
+}
+
+export interface RetailSentimentComponents {
+  hotChangeMean?: number | null;
+  hotUpRatio?: number | null;
+  limitUpRatio?: number | null;
+  marketUpRatio?: number | null;
+  hotStockCount?: number | null;
+}
+
+/** 散户情绪指数（A 股人气榜口径，与个股 sentimentScore 无关） */
+export interface RetailSentimentPayload {
+  schemaVersion?: string;
+  status?: 'ok' | 'partial' | string;
+  index?: number | null;
+  levelCode?: RetailSentimentLevelCode | string;
+  levelLabel?: string;
+  adviceCode?: string;
+  adviceLabel?: string;
+  attentionScore?: number | null;
+  extremityScore?: number | null;
+  buyIndex?: number | null;
+  sellIndex?: number | null;
+  buySellRatio?: number | null;
+  components?: RetailSentimentComponents;
+  hotStocks?: RetailSentimentHotStock[];
+  etfItems?: RetailSentimentEtfItem[];
+  source?: string;
+  asOf?: string;
+  warnings?: string[];
+}
+
+export interface SectorFundFlowRankItem {
+  code?: string;
+  name?: string;
+  netInflow?: number | null;
+}
+
+export interface SectorFundFlowSeries {
+  code?: string;
+  name?: string;
+  netInflow?: number | null;
+  /** 与 times 等长的当日累计主力净流入（亿元） */
+  values?: Array<number | null>;
+}
+
+/** 板块资金排行（降级源只下发排行时的 5 日 / 20 日累计净流入） */
+export interface SectorFundFlowCumulative {
+  d5?: {
+    top?: SectorFundFlowRankItem[];
+    bottom?: SectorFundFlowRankItem[];
+  };
+  d20?: {
+    top?: SectorFundFlowRankItem[];
+    bottom?: SectorFundFlowRankItem[];
+  };
+}
+
+/** 板块资金动向（A 股，东方财富板块资金流，单位亿元） */
+export interface SectorFundFlowPayload {
+  schemaVersion?: string;
+  status?: 'ok' | 'partial' | 'fallback' | string;
+  /** `ranking` = 降级源只下发排行，无 times/series 分时曲线 */
+  mode?: 'ranking' | string;
+  tradeDate?: string;
+  unit?: string;
+  asOf?: string;
+  boardCount?: number | null;
+  times?: string[];
+  series?: SectorFundFlowSeries[];
+  ranking?: {
+    top?: SectorFundFlowRankItem[];
+    bottom?: SectorFundFlowRankItem[];
+  };
+  /** 降级排行下的 5 日 / 20 日累计净流入前 / 后 N 板块 */
+  cumulative?: SectorFundFlowCumulative | null;
+  daily?: SectorFundFlowDaily | null;
+  source?: string;
+  warnings?: string[];
+}
+
+/** 板块内单只个股的主力净流入（净流入单位亿元） */
+export interface SectorFundFlowStock {
+  code?: string;
+  name?: string;
+  price?: number | null;
+  changePct?: number | null;
+  netInflow?: number | null;
+}
+
+/** 单个板块的日线主力净流入序列，与 daily.dates 等长，缺失日为 null */
+export interface SectorFundFlowDailySeries {
+  code?: string;
+  name?: string;
+  values?: Array<number | null>;
+  topStocks?: SectorFundFlowStock[];
+}
+
+/** 板块日线主力净流入（近 60 个交易日，单位亿元） */
+export interface SectorFundFlowDaily {
+  unit?: string;
+  dates?: string[];
+  series?: SectorFundFlowDailySeries[];
+}
+
 export interface MarketReviewPayload {
   version?: number;
   kind?: 'market_review' | string;
@@ -293,6 +474,8 @@ export interface MarketReviewPayload {
   sections?: MarketReviewPayloadSection[];
   markets?: Record<string, MarketReviewPayload>;
   markdownReport?: string;
+  retailSentimentIndex?: RetailSentimentPayload | null;
+  sectorFundFlow?: SectorFundFlowPayload | null;
 }
 
 export type AnalysisContextPackBlockStatus =
@@ -360,12 +543,41 @@ export interface AnalysisContextPackOverview {
   metadata: AnalysisContextPackOverviewMetadata;
 }
 
+/** 通达信资讯条目 */
+export interface TdxIntelItem {
+  title: string;
+  publishedAt?: string | null;
+  source?: string | null;
+  summary?: string | null;
+  url?: string | null;
+}
+
+export interface TdxIntelWindow {
+  days?: number;
+  beginDate?: string | null;
+  endDate?: string | null;
+}
+
+/** 通达信资讯补充（本次分析实际注入 news_context 的结构化快照） */
+export interface TdxIntelPayload {
+  schemaVersion: string;
+  source?: string | null;
+  market?: string | null;
+  window?: TdxIntelWindow | null;
+  news?: TdxIntelItem[];
+  reports?: TdxIntelItem[];
+}
+
 /** Details section */
 export interface ReportDetails {
   newsContent?: string;
   emptyNewsDisclosure?: string;
   rawResult?: Record<string, unknown>;
-  contextSnapshot?: Record<string, unknown> & { marketReviewPayload?: MarketReviewPayload };
+  contextSnapshot?: Record<string, unknown> & {
+    marketReviewPayload?: MarketReviewPayload;
+    prevEvaluation?: PriorAnalysisEvaluation;
+    recentEvaluations?: RecentEvaluation[];
+  };
   analysisContextPackOverview?: AnalysisContextPackOverview | null;
   financialReport?: Record<string, unknown>;
   dividendMetrics?: Record<string, unknown>;
@@ -373,6 +585,7 @@ export interface ReportDetails {
   sectorRankings?: SectorRankings;
   conceptRankings?: SectorRankings;
   marketStructure?: MarketStructureContext | null;
+  tdxIntel?: TdxIntelPayload | null;
 }
 
 /** Full analysis report */
