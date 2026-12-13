@@ -32,17 +32,25 @@ def _freeze_time(monkeypatch, value):
 
 @contextmanager
 def _timezone(name):
+    """临时切换进程时区。
+
+    Windows 没有 time.tzset()，设置 TZ 环境变量不会改变进程时区；
+    这里与 test_decision_signal_api 保持一致，仅在支持时刷新，
+    避免整个文件在 Windows 上因 AttributeError 全部失败。
+    """
     previous = os.environ.get("TZ")
     try:
         os.environ["TZ"] = name
-        time.tzset()
+        if hasattr(time, "tzset"):
+            time.tzset()
         yield
     finally:
         if previous is None:
             os.environ.pop("TZ", None)
         else:
             os.environ["TZ"] = previous
-        time.tzset()
+        if hasattr(time, "tzset"):
+            time.tzset()
 
 
 def _history(last_date, code="000001"):

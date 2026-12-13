@@ -188,8 +188,14 @@ class ScheduledAnalysisClaimTests(unittest.TestCase):
 
     def test_cleanup_removes_old_claims_but_retains_recent_ones(self):
         self.assertTrue(claim_scheduled_analysis(self.config, self.args, DUE))
-        with sqlite3.connect(self.database) as connection:
-            connection.execute("UPDATE scheduled_analysis_claims SET claimed_at = 0")
+        connection = sqlite3.connect(self.database)
+        try:
+            # sqlite3 的 with 只提交事务不关闭连接，Windows 下未关闭的句柄
+            # 会让 TemporaryDirectory.cleanup() 抛 WinError 32。
+            with connection:
+                connection.execute("UPDATE scheduled_analysis_claims SET claimed_at = 0")
+        finally:
+            connection.close()
         tomorrow = DUE + timedelta(days=1)
         self.assertTrue(claim_scheduled_analysis(self.config, self.args, tomorrow))
         self.assertTrue(claim_scheduled_analysis(self.config, self.args, DUE))
