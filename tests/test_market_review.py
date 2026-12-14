@@ -634,6 +634,86 @@ class MarketReviewLocalizationTestCase(unittest.TestCase):
         self.assertNotIn("#### 领涨板块 Top 5", markdown)
         self.assertNotIn("#### 领跌板块 Top 5", markdown)
 
+    def test_render_market_review_payload_markdown_keeps_concise_sector_block_once(self) -> None:
+        markdown = market_review_module._render_market_review_payload_markdown(
+            {
+                "title": "2026-06-03 大盘复盘",
+                "language": "zh",
+                "markdown_report": (
+                    "## 2026-06-03 大盘复盘\n\n"
+                    "### 三、板块主线\n\n"
+                    "#### 行业板块 Top 3\n"
+                    "| 领涨 | 涨跌幅 | 领跌 | 涨跌幅 |\n"
+                    "|------|--------|------|--------|\n"
+                    "| AI算力 | +3.25% | 煤炭 | -1.12% |"
+                ),
+                "sectors": {
+                    "top": [{"name": "AI算力", "change_pct": 3.25}],
+                    "bottom": [{"name": "煤炭", "change_pct": -1.12}],
+                },
+            }
+        )
+
+        self.assertEqual(markdown.count("#### 行业板块 Top 3"), 1)
+        self.assertNotIn("### 板块主线", markdown)
+        self.assertNotIn("#### 领涨板块 Top 5", markdown)
+        self.assertNotIn("#### 领跌板块 Top 5", markdown)
+
+    def test_build_previous_baseline_extracts_comparable_numbers(self) -> None:
+        payload = {
+            "region": "cn",
+            "date": "2026-12-11",
+            "indices": [
+                {"name": "上证指数", "current": 3652.4, "change_pct": 0.32},
+                {"name": "深证成指", "current": 10795.1, "change_pct": 0.41},
+            ],
+            "breadth": {
+                "up_count": 2100,
+                "down_count": 2600,
+                "flat_count": 150,
+                "limit_up_count": 45,
+                "limit_down_count": 8,
+                "total_amount": 16540.0,
+            },
+        }
+
+        baseline = market_review_module._build_previous_baseline(payload)
+
+        self.assertIsNotNone(baseline)
+        assert baseline is not None
+        self.assertEqual(baseline["date"], "2026-12-11")
+        self.assertEqual(baseline["total_amount"], 16540.0)
+        self.assertEqual(baseline["up_count"], 2100)
+        self.assertEqual(baseline["limit_up_count"], 45)
+        self.assertEqual(baseline["indices"]["上证指数"]["change_pct"], 0.32)
+
+    def test_build_previous_baseline_returns_none_without_comparable_fields(self) -> None:
+        self.assertIsNone(
+            market_review_module._build_previous_baseline({"date": "2026-12-11", "indices": []})
+        )
+
+    def test_extract_previous_region_payload_handles_combined_and_single_markets(self) -> None:
+        combined = {
+            "market_review_payload": {
+                "markets": {
+                    "cn": {"region": "cn", "date": "2026-12-11"},
+                    "us": {"region": "us", "date": "2026-12-11"},
+                }
+            }
+        }
+        self.assertEqual(
+            market_review_module._extract_previous_region_payload(combined, "cn")["region"],
+            "cn",
+        )
+        self.assertIsNone(market_review_module._extract_previous_region_payload(combined, "hk"))
+
+        single = {"market_review_payload": {"region": "cn", "date": "2026-12-11"}}
+        self.assertEqual(
+            market_review_module._extract_previous_region_payload(json.dumps(single), "cn")["date"],
+            "2026-12-11",
+        )
+        self.assertIsNone(market_review_module._extract_previous_region_payload(single, "us"))
+
     def test_render_market_review_payload_markdown_appends_each_market_sector_fallback(self) -> None:
         markdown = market_review_module._render_market_review_payload_markdown(
             {
@@ -924,6 +1004,58 @@ class MarketReviewLocalizationTestCase(unittest.TestCase):
                     os.environ.pop("DATABASE_PATH", None)
                 else:
                     os.environ["DATABASE_PATH"] = old_db_path
+
+
+class MarketReviewPhaseInjectionTestCase(unittest.TestCase):
+    def _make_notifier(self) -> MagicMock:
+        notifier = MagicMock()
+        notifier.save_report_to_file.return_value = "/tmp/market_review.md"
+        notifier.is_available.return_value = True
+        notifier.send.return_value = True
+        return notifier
+
+    def test_run_market_review_injects_market_phase_context(self) -> None:
+        notifier = self._make_notifier()
+        market_analyzer = MagicMock()
+        market_analyzer.run_daily_review_with_snapshot.return_value = SimpleNamespace(
+            report="## 2026-12-14 大盘复盘（盘前）\n\n正文",
+            market_light_snapshot=None,
+        )
+
+        with patch.object(
+            market_review_module,
+            "MarketAnalyzer",
+            return_value=market_analyzer,
+        ), patch.object(
+            market_review_module,
+            "_safe_market_phase_context",
+            return_value={"phase": "premarket", "effective_daily_bar_date": "2026-12-11"},
+        ) as mock_phase, patch.object(
+            market_review_module,
+            "_persist_market_review_history",
+        ):
+            result = run_market_review(
+                notifier,
+                config=SimpleNamespace(report_language="zh", market_review_region="cn"),
+                send_notification=False,
+            )
+
+        self.assertIn("## 2026-12-14 大盘复盘（盘前）", result)
+        self.assertEqual(
+            market_analyzer.market_phase_context,
+            {"phase": "premarket", "effective_daily_bar_date": "2026-12-11"},
+        )
+        mock_phase.assert_called_once_with("cn", "cli")
+
+    def test_safe_market_phase_context_fails_open_to_empty_dict(self) -> None:
+        with patch(
+            "src.core.trading_calendar.build_market_phase_context",
+            side_effect=RuntimeError("calendar down"),
+        ):
+            self.assertEqual(
+                market_review_module._safe_market_phase_context("cn", "cli"),
+                {},
+            )
 
 
 if __name__ == "__main__":

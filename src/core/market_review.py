@@ -12,6 +12,7 @@
 
 import logging
 import inspect
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -172,6 +173,27 @@ def _resolve_market_review_regions(raw_region: Optional[str]) -> list[str]:
     return normalized.split(",")
 
 
+def _safe_market_phase_context(market: str, trigger_source: str) -> Dict[str, Any]:
+    """Resolve the report phase for one market; failure degrades to an empty context."""
+
+    try:
+        from src.core.trading_calendar import build_market_phase_context
+
+        return build_market_phase_context(
+            market=market,
+            trigger_source=trigger_source,
+        ).to_dict()
+    except Exception as exc:  # noqa: BLE001 - 时段识别失败不应阻断复盘
+        logger.warning(
+            "[MarketReview] component=market_review action=market_phase status=failed "
+            "trigger_source=%s market=%s error=%s",
+            trigger_source,
+            market,
+            exc,
+        )
+        return {}
+
+
 def run_market_review(
     notifier: NotificationService,
     analyzer: Optional[GeminiAnalyzer] = None,
@@ -245,6 +267,8 @@ def run_market_review(
                     region=mkt,
                     config=runtime_config,
                 )
+                mkt_analyzer.previous_baseline = _safe_previous_market_review_baseline(mkt)
+                mkt_analyzer.market_phase_context = _safe_market_phase_context(mkt, trigger_source)
                 review_result = mkt_analyzer.run_daily_review_with_snapshot()
                 mkt_report = review_result.report
                 _collect_market_light_snapshot(
@@ -283,6 +307,8 @@ def run_market_review(
                 region=run_region,
                 config=runtime_config,
             )
+            market_analyzer.previous_baseline = _safe_previous_market_review_baseline(run_region)
+            market_analyzer.market_phase_context = _safe_market_phase_context(run_region, trigger_source)
             review_result = market_analyzer.run_daily_review_with_snapshot()
             review_report = review_result.report
             market_light_snapshots = {}
@@ -721,6 +747,14 @@ def _markdown_contains_sector_markers(text: str) -> bool:
         "#### Lagging Sectors",
         "#### Leading Industry Sectors",
         "#### Lagging Industry Sectors",
+        # 精简版注入块（领涨/领跌并列 Top 3）同样视为已含板块信息，
+        # 否则会再追加一份 5 行「领涨板块 Top 5」，形成重复段落。
+        "#### 行业板块 Top",
+        "#### 概念板块 Top",
+        "#### Industry Top",
+        "#### Concept Top",
+        "| 领涨 | 涨跌幅 | 领跌 | 涨跌幅 |",
+        "| Leader | Change | Laggard | Change |",
         "| 排名 | 板块 |",
         "| 排名 | 行业板块 |",
         "| Rank | Sector |",
@@ -777,6 +811,157 @@ def _normalize_market_review_heading(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(value.lstrip("#").strip().lower().split())
+
+
+_MARKET_REVIEW_BASELINE_SCAN_LIMIT = 100
+# 前值只对「上一交易日」有意义；历史复盘过旧时不再当作前值，避免与久远数据对比
+_MARKET_REVIEW_BASELINE_MAX_GAP_DAYS = 5
+
+
+def _extract_previous_region_payload(raw_context_snapshot: Any, region: str) -> Optional[Dict[str, Any]]:
+    """从历史 context_snapshot 里取出指定市场的复盘 payload。"""
+    if not raw_context_snapshot:
+        return None
+    try:
+        snapshot = (
+            json.loads(raw_context_snapshot)
+            if isinstance(raw_context_snapshot, str)
+            else raw_context_snapshot
+        )
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(snapshot, dict):
+        return None
+    payload = snapshot.get("market_review_payload")
+    if not isinstance(payload, dict):
+        return None
+    markets = payload.get("markets")
+    if isinstance(markets, dict):
+        candidate = markets.get(region)
+        return candidate if isinstance(candidate, dict) else None
+    if str(payload.get("region") or "").strip().lower() != region:
+        return None
+    return payload
+
+
+def _build_previous_baseline(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """从上一交易日 payload 里抽取可对比的原始数值；字段缺失时返回 None。"""
+    trade_date = str(payload.get("date") or "").strip()
+    if not trade_date:
+        return None
+    baseline: Dict[str, Any] = {"date": trade_date, "indices": {}}
+
+    for index_item in payload.get("indices") or []:
+        if not isinstance(index_item, dict):
+            continue
+        name = str(index_item.get("name") or "").strip()
+        try:
+            change_pct = float(index_item.get("change_pct"))
+        except (TypeError, ValueError):
+            continue
+        if not name:
+            continue
+        try:
+            close = float(index_item.get("current") or 0.0)
+        except (TypeError, ValueError):
+            close = 0.0
+        baseline["indices"][name] = {"close": close, "change_pct": change_pct}
+
+    breadth = payload.get("breadth")
+    if isinstance(breadth, dict):
+        for key in ("up_count", "down_count", "flat_count", "limit_up_count", "limit_down_count"):
+            value = breadth.get(key)
+            if isinstance(value, (int, float)):
+                baseline[key] = int(value)
+        try:
+            baseline["total_amount"] = float(breadth.get("total_amount") or 0.0)
+        except (TypeError, ValueError):
+            baseline["total_amount"] = 0.0
+
+    comparable_keys = ("total_amount", "up_count", "limit_up_count")
+    if not baseline["indices"] and not any(key in baseline for key in comparable_keys):
+        return None
+    return baseline
+
+
+def _load_previous_market_review_baseline(
+    region: str,
+    *,
+    before_trade_date: str,
+    db_manager: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """读取上一交易日落库的复盘数值，供报告做同口径前值对比。
+
+    只读历史落库数据，不重新取数，避免不同数据源口径混用；历史缺失或解析失败返回 None。
+    """
+    cutoff = str(before_trade_date or "").strip()
+    normalized_region = str(region or "").strip().lower()
+    if not cutoff or not normalized_region:
+        return None
+
+    from sqlalchemy import desc as _desc
+
+    from src.storage import AnalysisHistory, DatabaseManager
+
+    db = db_manager or DatabaseManager.get_instance()
+    with db.get_session() as session:
+        rows = (
+            session.query(AnalysisHistory)
+            .filter(
+                AnalysisHistory.code == MARKET_REVIEW_HISTORY_CODE,
+                AnalysisHistory.report_type == MARKET_REVIEW_REPORT_TYPE,
+            )
+            .order_by(_desc(AnalysisHistory.created_at), _desc(AnalysisHistory.id))
+            .limit(_MARKET_REVIEW_BASELINE_SCAN_LIMIT)
+            .all()
+        )
+
+    best_date = ""
+    best_baseline: Optional[Dict[str, Any]] = None
+    for row in rows:
+        payload = _extract_previous_region_payload(row.context_snapshot, normalized_region)
+        if not payload:
+            continue
+        trade_date = str(payload.get("date") or "").strip()
+        if not trade_date or trade_date >= cutoff or trade_date <= best_date:
+            continue
+        baseline = _build_previous_baseline(payload)
+        if baseline is None:
+            continue
+        best_date = trade_date
+        best_baseline = baseline
+    return best_baseline
+
+
+def _safe_previous_market_review_baseline(region: str) -> Optional[Dict[str, Any]]:
+    """前值基线读取失败不阻断复盘；历史过旧时同样视为无前值。"""
+    try:
+        today = datetime.now().date()
+        baseline = _load_previous_market_review_baseline(
+            region,
+            before_trade_date=today.strftime("%Y-%m-%d"),
+        )
+    except Exception as exc:  # noqa: BLE001 - 前值属于增强项
+        logger.warning(
+            "[MarketReview] 读取前值基线失败（fail-open）: region=%s error=%s",
+            region,
+            exc,
+        )
+        return None
+    if not baseline:
+        return None
+    try:
+        baseline_date = datetime.strptime(str(baseline.get("date") or ""), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    if (today - baseline_date).days > _MARKET_REVIEW_BASELINE_MAX_GAP_DAYS:
+        logger.info(
+            "[MarketReview] 前值基线过旧，跳过对比: region=%s baseline_date=%s",
+            region,
+            baseline.get("date"),
+        )
+        return None
+    return baseline
 
 
 def _persist_market_review_history(

@@ -378,6 +378,8 @@ scope/type 校验是双向约束：`target_scope=market` 只能使用两类 Mark
 
 `dimensions` 使用 canonical scorer 单一来源，`build_market_light_snapshot()`、大盘复盘注入块和告警 service 不重复实现 scoring。`_build_market_temperature()` 只是 thin wrapper；红绿灯 `status` 阈值保持 `60/40`，temperature label 阈值保持 `70/55/40`。
 
+数值一致性守卫：当方向性指数全部同向、且与个股宽度明显背离（指数全跌但上涨占比 > 50%，或指数全涨但上涨占比 < 50%）时，`temperature_label` 固定为「结构分化」/`divergent`，`score`、`status` 与阈值不变；同时把背离事实（指数平均涨跌幅、上涨家数占比）写入 `reasons` 首位，并去掉与之重复的宽度/指数依据，避免「55/100 偏暖」与「主要指数全线收绿」并存。
+
 | dimension | `available=true` 条件 | fallback score |
 | --- | --- | --- |
 | `breadth` | `has_market_stats && (up_count + down_count) > 0` | `50` |

@@ -480,7 +480,7 @@ daily_stock_analysis/
 > - TickFlow 可通过申万一级行业标的池与全 A 股行情生成行业涨跌排行，并优先参与市场结构行业主线 fallback；概念题材排行仍由现有 AkShare / Tushare / Efinance 链路提供。
 > - TickFlow 官方 quickstart 提供了 `quotes.get(universes=["CN_Equity_A"])` 用法，但不同 API Key 不一定拥有对应权限；批量日 K、深度和财务等能力也按权限 fail-open。
 > - TickFlow 实际返回的 `change_pct` / `amplitude` 为比例值；系统已在接入层统一转换为百分比值，确保与现有数据源字段语义一致。
-> - A 股大盘复盘报告采用盘后工作台式结构：固定包含盘面信号、指数明细、板块 Top 表、近三日市场线索、明日交易计划和风险提示；盘面信号以 `66/100（偏暖，可进攻）` 这类纯文本分数表达，避免色块进度条在不同终端显示不一致；近三日市场线索只列标题、来源和链接，不再展示搜索摘要片段；若部分数据源缺失，则保留可用区块并在对应位置降级展示。
+> - A 股大盘复盘报告采用盘后工作台式结构：固定包含盘面信号、指数明细、板块 Top 表、近三日市场线索、明日交易计划和风险提示；盘面信号以 `66/100（偏暖，可进攻）` 这类纯文本分数表达，避免色块进度条在不同终端显示不一致；近三日市场线索只列标题、来源和链接，不再展示搜索摘要片段；若部分数据源缺失，则保留可用区块并在对应位置降级展示。指数表为 4 列（指数/最新/涨跌幅/成交额），板块榜为领涨与领跌并列 Top 3；有历史复盘时追加「前值对比」单行（成交额、上涨家数、涨停家数、基准指数涨跌幅，5 个自然日内有效），有指数日线时追加「均线与20日区间」表（MA5/MA20/距 MA20/20 日区间）；温度标签与指数方向明显背离时显示「结构分化」而非「偏暖」。
 > - 字段契约：
 >   - `fundamental_context.belong_boards` = 个股关联板块列表；A 股从 AkShare 板块名单写入，美股/港股从 yfinance `info.sector` / `info.industry` 写入，无数据时为 `[]`；
 >   - `fundamental_context.boards.data` = `sector_rankings`（板块涨跌榜，结构 `{top, bottom}`，HK/US 当前不提供）；
@@ -998,7 +998,7 @@ P0 只新增内部市场阶段推断基线，不改变现有每日收盘报告�
 当前入口现状：
 
 - 普通个股分析、Agent 分析、Web 手动分析、Bot `/analyze` / `/ask`、schedule、GitHub Actions 仍沿用既有分析路径和盘后复盘口径，不会因为 P0 阶段基线自动切换 Prompt 或输出结构。
-- 大盘复盘仍按 `MARKET_REVIEW_REGION` 与交易日过滤运行，不消费市场阶段标签。
+- 大盘复盘按 `MARKET_REVIEW_REGION` 与交易日过滤运行，并在运行时消费市场阶段标签区分盘前 / 盘中 / 盘后报告（见下节「大盘复盘时段分流」）。
 - 跨市场混合自选股应按每个 symbol 自身市场分别推断阶段；聚合报告展示“多市场阶段不一致”留给 P1+。
 
 已知问题基线：
@@ -1164,6 +1164,18 @@ P7 只做盘前 / 盘中 / 盘后分析的用户可见说明收口，不新增�
 `analysis_phase` 是请求覆盖值，最终报告阶段仍以 `report.meta.market_phase_summary.phase` 为准。旧调用不传 `analysis_phase` 时保持兼容；旧历史缺少 `market_phase_summary` 或 `analysis_context_pack_overview` 时返回空字段，不影响报告读取。回测查询支持 `analysis_phase=premarket|intraday|postmarket|unknown` 过滤，并按 P6 规则把午间和临近收盘归入 intraday。
 
 `SAVE_CONTEXT_SNAPSHOT=false` 或 CLI `--no-context-snapshot` 只停止新历史持久化整份 `context_snapshot`，因此新历史不再公开 phase summary / pack overview / diagnostics snapshot 等持久化摘要；它不关闭当次 `AnalysisContextPack` 构建，不移除 Prompt 中的低敏 `analysis_context_pack_summary`，也不改变报告 JSON schema。调用方若要临时回到更接近旧盘后口径的输出，可固定传 `analysis_phase=postmarket`；若要彻底移除 P0-P6 阶段/pack runtime 接入，需要发布回滚或代码回滚。
+
+#### 大盘复盘时段分流
+
+大盘复盘运行时会按报告市场推断当前阶段（`premarket` / `intraday` / `lunch_break` / `closing_auction` / `postmarket` / `non_trading` / `unknown`），并据此切换报告标题、首行时段说明、指数表口径和提示词约束。阶段推断失败时按 `unknown` 回退到原有盘后口径，不阻断复盘生成。
+
+| 阶段分组 | 标题示例 | 报告口径 |
+| --- | --- | --- |
+| 盘前 / 非交易日 | `## 2026-12-14 大盘复盘（盘前）` | 数据为上一交易日收盘结果，首行注明数据口径日期；交易计划改为「今日交易计划」；禁止把今日走势写成已发生。 |
+| 盘中 / 午间休市 / 临近收盘 | `## 2026-12-14 大盘复盘（盘中）` | 指数与成交额标注为盘中快照、日线未完成；交易计划改为「收盘前计划」；要求说明仍需收盘确认的结论。 |
+| 盘后 / 未知阶段 | `## 2026-12-14 大盘复盘（盘后）` | 保持完整交易日复盘语义，交易计划为「明日交易计划」；`unknown` 时不追加时段后缀，与旧报告一致。 |
+
+时段信息同时写入结构化 `market_review_payload.market_phase`（`MarketPhaseContext.to_dict()` 口径），Web 与推送继续以 Markdown 报告为主，无需额外适配即可看到标题后缀与时段说明行。盘中时段的成交额尚未走完，因此「前值对比」在该时段跳过成交额环比，只保留涨跌家数、涨停家数与基准指数涨跌幅。
 
 #### 使用 Crontab
 

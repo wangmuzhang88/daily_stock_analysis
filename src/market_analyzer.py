@@ -58,6 +58,26 @@ _CHINESE_SECTION_PATTERNS = {
     "news_catalysts": r"###\s*五、(?:消息催化|后市展望)",
 }
 
+# 复盘报告时段：标题后缀、首行时段说明和指数表口径随盘前/盘中/盘后切换。
+_REPORT_PHASE_LABELS_ZH = {
+    "premarket": "盘前",
+    "intraday": "盘中",
+    "lunch_break": "午间休市",
+    "closing_auction": "临近收盘",
+    "postmarket": "盘后",
+    "non_trading": "非交易日",
+}
+_REPORT_PHASE_LABELS_EN = {
+    "premarket": "pre-market",
+    "intraday": "intraday",
+    "lunch_break": "lunch break",
+    "closing_auction": "near close",
+    "postmarket": "post-market",
+    "non_trading": "non-trading day",
+}
+_PREMARKET_LIKE_PHASES = frozenset({"premarket", "non_trading"})
+_INTRADAY_LIKE_PHASES = frozenset({"intraday", "lunch_break", "closing_auction"})
+
 
 @dataclass
 class MarketIndex:
@@ -156,6 +176,11 @@ class MarketAnalyzer:
         self.region = region if region in ("cn", "us", "hk", "jp", "kr") else "cn"
         self.profile: MarketProfile = get_profile(self.region)
         self.strategy = get_market_strategy_blueprint(self.region)
+        # 上一交易日基线（由 core.market_review 注入落库口径的历史数值），缺失时不渲染前值对比
+        self.previous_baseline: Optional[Dict[str, Any]] = None
+        # 市场阶段上下文（由 core.market_review 注入），缺失时按 unknown 回退到原有盘后口径
+        self.market_phase_context: Optional[Dict[str, Any]] = None
+        self._index_technicals_cache: Optional[Dict[str, Any]] = None
 
     def _log_context(self) -> str:
         return f"component=market_review region={self.region}"
@@ -343,8 +368,43 @@ class MarketAnalyzer:
             return "🔴" if change_pct > 0 else "🟢"
         return "🟢" if change_pct > 0 else "🔴"
 
+    def _market_phase(self) -> str:
+        """返回注入的市场阶段；未注入或非法值时回退 unknown，保持原有盘后口径。"""
+        context = getattr(self, "market_phase_context", None)
+        if isinstance(context, dict):
+            phase = str(context.get("phase") or "").strip().lower()
+            if phase in _REPORT_PHASE_LABELS_ZH:
+                return phase
+        return "unknown"
+
+    def _market_phase_label(self, language: Optional[str] = None) -> str:
+        """返回当前阶段的可读标签；unknown 返回空串，表示不追加任何时段标识。"""
+        labels = (
+            _REPORT_PHASE_LABELS_EN
+            if (language or self._get_review_language()) == "en"
+            else _REPORT_PHASE_LABELS_ZH
+        )
+        return labels.get(self._market_phase(), "")
+
+    def _report_phase_kind(self) -> str:
+        """把细分阶段归并为三种报告框架：premarket / intraday / postmarket。"""
+        phase = self._market_phase()
+        if phase in _PREMARKET_LIKE_PHASES:
+            return "premarket"
+        if phase in _INTRADAY_LIKE_PHASES:
+            return "intraday"
+        return "postmarket"
+
+    def _get_effective_bar_date(self) -> str:
+        """返回最新可复用完整日线日期，缺失时为空串。"""
+        context = getattr(self, "market_phase_context", None)
+        if isinstance(context, dict):
+            return str(context.get("effective_daily_bar_date") or "").strip()
+        return ""
+
     def _get_review_title(self, date: str) -> str:
-        if self._get_review_language() == "en":
+        language = self._get_review_language()
+        if language == "en":
             market_names = {
                 "us": "US Market Recap",
                 "hk": "HK Market Recap",
@@ -352,8 +412,80 @@ class MarketAnalyzer:
                 "kr": "Korea Market Recap",
             }
             market_name = market_names.get(self.region, "A-share Market Recap")
-            return f"## {date} {market_name}"
-        return f"## {date} 大盘复盘"
+            title = f"## {date} {market_name}"
+        else:
+            title = f"## {date} 大盘复盘"
+        phase_label = self._market_phase_label(language)
+        if not phase_label:
+            return title
+        if language == "en":
+            return f"{title} ({phase_label})"
+        return f"{title}（{phase_label}）"
+
+    def _build_phase_banner_block(self, overview: MarketOverview) -> str:
+        """渲染标题下方的时段说明行，明确报告是盘前预判、盘中快照还是盘后复盘。"""
+        phase_label = self._market_phase_label()
+        if not phase_label:
+            return ""
+        phase_kind = self._report_phase_kind()
+        effective_date = self._get_effective_bar_date()
+        if self._get_review_language() == "en":
+            if phase_kind == "premarket":
+                basis = effective_date or "the latest completed session"
+                return (
+                    f"> Report period: {phase_label} | Data basis: {basis} close; the current session "
+                    "has not opened, so all market data below comes from the previous session."
+                )
+            if phase_kind == "intraday":
+                return (
+                    f"> Report period: {phase_label} | The session is still open; index levels and "
+                    "turnover are an intraday snapshot and the daily bar is unfinished."
+                )
+            return f"> Report period: {phase_label} | Data basis: completed session close."
+        if phase_kind == "premarket":
+            basis = effective_date or "上一交易日"
+            return (
+                f"> 报告时段：{phase_label}｜数据口径：{basis} 收盘；今日尚未开盘，"
+                "以下盘面数据均为上一交易日结果。"
+            )
+        if phase_kind == "intraday":
+            return (
+                f"> 报告时段：{phase_label}｜今日尚未收盘，指数与成交额为盘中快照，"
+                "日线未完成，结论需收盘确认。"
+            )
+        return f"> 报告时段：{phase_label}｜数据口径：完整交易日收盘数据。"
+
+    def _ensure_phase_header(self, report: str, overview: MarketOverview) -> str:
+        """把时段说明固定插入报告标题下方，避免模型改写后丢失时段标识。"""
+        banner = self._build_phase_banner_block(overview)
+        if not banner or not report or banner in report:
+            return report
+        lines = report.splitlines()
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith("## "):
+                return "\n".join(lines[: index + 1] + ["", banner] + lines[index + 1 :])
+        # 无标题的片段正文（如多市场合并前的片段）不加时段行，避免污染上层标题结构。
+        return report
+
+    def _build_phase_prompt_block(self) -> str:
+        """复用统一的市场阶段提示词段落；失败时降级为空，不阻断复盘生成。"""
+        context = getattr(self, "market_phase_context", None)
+        if not isinstance(context, dict) or not context:
+            return ""
+        try:
+            from src.market_phase_prompt import format_market_phase_prompt_section
+
+            return format_market_phase_prompt_section(
+                context,
+                report_language=self._get_output_language(),
+            )
+        except Exception as exc:  # noqa: BLE001 - 时段提示失败不影响复盘
+            logger.debug(
+                "[大盘] %s action=build_phase_prompt status=failed error=%s",
+                self._log_context(),
+                exc,
+            )
+            return ""
 
     def _get_index_hint(self) -> str:
         if self._get_review_language() == "en":
@@ -1060,6 +1192,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "markdown_report": report,
         }
 
+        phase_context = getattr(self, "market_phase_context", None)
+        if isinstance(phase_context, dict) and phase_context:
+            payload["market_phase"] = dict(phase_context)
+
         if light is not None:
             payload["market_light"] = light
 
@@ -1267,13 +1403,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if language == "en":
             lines = []
             if isinstance(light, dict):
-                lines.extend(
-                    [
-                        f"- **Market Signal**: {light['score']}/100 "
-                        f"({light['temperature_label']}, {light['label']})",
-                        f"- **Drivers**: {'; '.join(light['reasons'])}",
-                        f"- **Guidance**: {light['guidance']}",
-                    ]
+                lines.append(
+                    f"- **Market Signal**: {light['score']}/100 "
+                    f"({light['temperature_label']}, {light['label']})"
+                    f" | Drivers: {'; '.join(light['reasons'])}"
+                    f" | Guidance: {light['guidance']}"
                 )
             if has_stats:
                 breadth_values = (
@@ -1298,6 +1432,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             else:
                 if self.profile.has_market_stats:
                     lines.append("- **Breadth**: data unavailable (data source error)")
+            baseline_line = self._build_baseline_block(overview)
+            if baseline_line:
+                lines.append("")
+                lines.append(baseline_line)
             return "\n".join(lines)
         lines = []
         score = light["score"] if isinstance(light, dict) else None
@@ -1306,12 +1444,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         up_ratio = overview.up_count / participation if participation else 0.0
         limit_spread = overview.limit_up_count - overview.limit_down_count
         if isinstance(light, dict) and score is not None:
-            lines.extend(
-                [
-                    f"- **盘面信号**：{score}/100（{label}，{light['label']}）",
-                    f"- **信号依据**：{'；'.join(light['reasons'])}",
-                    f"- **操作建议**：{light['guidance']}",
-                ]
+            lines.append(
+                f"- **盘面信号**：{score}/100（{label}，{light['label']}）"
+                f"｜依据：{'；'.join(light['reasons'])}｜建议：{light['guidance']}"
             )
         if has_stats:
             if lines:
@@ -1342,6 +1477,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         else:
             if self.profile.has_market_stats:
                 lines.append("- 涨跌家数与两市成交额：数据暂不可用（数据源异常）")
+        baseline_line = self._build_baseline_block(overview)
+        if baseline_line:
+            if lines:
+                lines.append("")
+            lines.append(baseline_line)
         return "\n".join(lines)
 
     @staticmethod
@@ -1390,6 +1530,24 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 "red": "风险偏高，优先控制回撤，避免追高弱反弹。",
             }
             reasons = self._build_market_light_reasons_zh(overview, score)
+
+        divergence_reason = str(scores.get("divergence_reason") or "").strip()
+        if divergence_reason:
+            # 背离描述已包含指数均值与上涨占比，去掉重复依据后置于首位，避免同一数据重复两遍
+            duplicated_markers = (
+                "上涨家数占比",
+                "主要指数平均涨跌幅",
+                "advancers ratio",
+                "average major-index change",
+            )
+            reasons = [
+                divergence_reason,
+                *[
+                    item
+                    for item in reasons
+                    if not any(marker in item for marker in duplicated_markers)
+                ],
+            ][:4]
 
         snapshot = MarketLightSnapshot(
             region=self.region,
@@ -1451,6 +1609,206 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             reasons.append("limited structured breadth data; using available market inputs")
         return reasons[:4]
 
+    # 只为核心指数补均线，避免为全部指数逐个外呼拖慢复盘
+    _TECHNICAL_INDEX_SUFFIXES = ("000001", "399001", "399006")
+    _TECHNICAL_WINDOW = 20
+
+    def _build_baseline_block(self, overview: MarketOverview) -> str:
+        """渲染「前值对比」单行：对比同口径的历史落库数值，缺失时返回空串。"""
+        baseline = getattr(self, "previous_baseline", None)
+        if not isinstance(baseline, dict):
+            return ""
+        language = self._get_review_language()
+        parts: List[str] = []
+
+        prev_amount = baseline.get("total_amount")
+        # 盘中成交额是未走完的累计值，与完整交易日直接对比会得出失真的“缩量”，此时跳过该行
+        is_partial_session = self._report_phase_kind() == "intraday"
+        if (
+            not is_partial_session
+            and isinstance(prev_amount, (int, float))
+            and prev_amount > 0
+            and overview.total_amount > 0
+        ):
+            delta = (overview.total_amount - prev_amount) / prev_amount * 100
+            parts.append(
+                f"turnover {prev_amount:.0f} → {overview.total_amount:.0f} ({delta:+.1f}%)"
+                if language == "en"
+                else f"成交额 {prev_amount:.0f} → {overview.total_amount:.0f} 亿（{delta:+.1f}%）"
+            )
+
+        prev_up = baseline.get("up_count")
+        if isinstance(prev_up, int) and prev_up > 0 and overview.up_count > 0:
+            parts.append(
+                f"advancers {prev_up} → {overview.up_count}"
+                if language == "en"
+                else f"上涨 {prev_up} → {overview.up_count} 家"
+            )
+
+        prev_limit_up = baseline.get("limit_up_count")
+        if isinstance(prev_limit_up, int) and prev_limit_up > 0 and overview.limit_up_count > 0:
+            parts.append(
+                f"limit-up {prev_limit_up} → {overview.limit_up_count}"
+                if language == "en"
+                else f"涨停 {prev_limit_up} → {overview.limit_up_count} 家"
+            )
+
+        prev_indices = baseline.get("indices")
+        if isinstance(prev_indices, dict):
+            mood_code = str(getattr(self.profile, "mood_index_code", "") or "").strip()
+            mood_index = next(
+                (
+                    idx
+                    for idx in overview.indices
+                    if mood_code and (idx.code == mood_code or idx.code.endswith(mood_code))
+                ),
+                None,
+            )
+            if mood_index is not None:
+                prev_mood = prev_indices.get(mood_index.name)
+                if isinstance(prev_mood, dict):
+                    try:
+                        prev_change = float(prev_mood.get("change_pct"))
+                    except (TypeError, ValueError):
+                        prev_change = None
+                    if prev_change is not None:
+                        parts.append(
+                            f"{mood_index.name} {prev_change:+.2f}% → {mood_index.change_pct:+.2f}%"
+                        )
+
+        if not parts:
+            return ""
+        trade_date = str(baseline.get("date") or "").strip()
+        label = "Previous session" if language == "en" else "前值对比"
+        suffix = ""
+        if trade_date:
+            suffix = f" ({trade_date})" if language == "en" else f"（{trade_date}）"
+        separator = " | " if language == "en" else "｜"
+        return f"- **{label}**{suffix}：{separator.join(parts)}"
+
+    def _get_index_technicals(self, overview: MarketOverview) -> Dict[str, Dict[str, float]]:
+        """计算核心指数的 MA5/MA20 与 20 日区间（仅 A 股，取数失败降级为空）。"""
+        if self.region != "cn":
+            return {}
+        cache = getattr(self, "_index_technicals_cache", None)
+        if isinstance(cache, dict) and cache.get("date") == overview.date:
+            cached = cache.get("value")
+            return cached if isinstance(cached, dict) else {}
+
+        result: Dict[str, Dict[str, float]] = {}
+        data_manager = getattr(self, "data_manager", None)
+        if data_manager is not None:
+            for idx in overview.indices:
+                code = str(idx.code or "").strip().lower()
+                if not code or not any(code.endswith(suffix) for suffix in self._TECHNICAL_INDEX_SUFFIXES):
+                    continue
+                stats = self._fetch_index_technical_stats(data_manager, idx.code)
+                if stats:
+                    result[idx.code] = stats
+        self._index_technicals_cache = {"date": overview.date, "value": result}
+        return result
+
+    def _fetch_index_technical_stats(
+        self,
+        data_manager: Any,
+        code: str,
+    ) -> Dict[str, float]:
+        """取单只指数近 30 根日线并计算均线与区间，任一异常返回空字典。"""
+        try:
+            daily_data, _source = data_manager.get_daily_data(code, days=30)
+        except Exception as exc:  # noqa: BLE001 - 技术面属于增强项，失败不影响复盘
+            logger.warning(
+                "[大盘] %s action=get_index_technicals code=%s status=failed error=%s",
+                self._log_context(),
+                code,
+                exc,
+            )
+            return {}
+        if daily_data is None or getattr(daily_data, "empty", True):
+            return {}
+
+        closes = self._extract_numeric_series(daily_data, ("收盘", "close"))
+        if len(closes) < self._TECHNICAL_WINDOW:
+            return {}
+        highs = self._extract_numeric_series(daily_data, ("最高", "high"))
+        lows = self._extract_numeric_series(daily_data, ("最低", "low"))
+        window_closes = closes[-self._TECHNICAL_WINDOW:]
+        highs = highs[-self._TECHNICAL_WINDOW:] or window_closes
+        lows = lows[-self._TECHNICAL_WINDOW:] or window_closes
+        return {
+            "ma5": sum(closes[-5:]) / 5,
+            "ma20": sum(window_closes) / self._TECHNICAL_WINDOW,
+            "range_high": max(highs),
+            "range_low": min(lows),
+        }
+
+    @staticmethod
+    def _extract_numeric_series(daily_data: Any, candidates: Tuple[str, ...]) -> List[float]:
+        columns = getattr(daily_data, "columns", None)
+        if columns is None:
+            return []
+        for name in candidates:
+            if name not in columns:
+                continue
+            values: List[float] = []
+            for raw in daily_data[name].tolist():
+                try:
+                    values.append(float(raw))
+                except (TypeError, ValueError):
+                    continue
+            if values:
+                return values
+        return []
+
+    def _build_index_technicals_block(self, overview: MarketOverview) -> str:
+        """渲染核心指数均线位置与 20 日区间，用一行数值给出支撑/压力锚点。"""
+        technicals = self._get_index_technicals(overview)
+        if not technicals:
+            return ""
+        language = self._get_review_language()
+        if language == "en":
+            lines = [
+                "#### Moving Average & 20-Day Range",
+                "| Index | MA5 | MA20 | vs MA20 | 20-Day Range |",
+                "|-------|-----|------|---------|--------------|",
+            ]
+        else:
+            lines = [
+                "#### 均线与20日区间",
+                "| 指数 | MA5 | MA20 | 距MA20 | 20日区间 |",
+                "|------|-----|------|--------|----------|",
+            ]
+        for idx in overview.indices:
+            stats = technicals.get(idx.code)
+            if not stats:
+                continue
+            # 行情异常时 current 可能为 0，此时偏离度没有意义，整行跳过而不是输出 -100%
+            if not idx.current or idx.current <= 0:
+                continue
+            deviation = (
+                (idx.current / stats["ma20"] - 1) * 100 if stats.get("ma20") else 0.0
+            )
+            lines.append(
+                f"| {idx.name} | {stats['ma5']:.2f} | {stats['ma20']:.2f} | {deviation:+.2f}% | "
+                f"{stats['range_low']:.0f}–{stats['range_high']:.0f} |"
+            )
+        return "\n".join(lines) if len(lines) > 3 else ""
+
+    def _get_indices_last_column_label(self) -> str:
+        """指数点位列表头随阶段切换，避免盘前用上一交易日收盘价冒充“最新”。"""
+        phase_kind = self._report_phase_kind()
+        if self._get_review_language() == "en":
+            if phase_kind == "premarket":
+                return "Prev Close"
+            if phase_kind == "intraday":
+                return "Last (Intraday)"
+            return "Last"
+        if phase_kind == "premarket":
+            return "上一交易日收盘"
+        if phase_kind == "intraday":
+            return "最新（盘中）"
+        return "最新"
+
     def _build_indices_block(self, overview: MarketOverview) -> str:
         """构建指数行情表格"""
         if not overview.indices:
@@ -1463,23 +1821,25 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             )
         if self._get_review_language() == "en":
             lines = [
-                f"| Index | Last | Change % | Open | High | Low | Amplitude | Turnover ({self._get_turnover_unit_label()}) |",
-                "|-------|------|----------|------|------|-----|-----------|-----------------|",
+                f"| Index | {self._get_indices_last_column_label()} | Change % | "
+                f"Turnover ({self._get_turnover_unit_label()}) |",
+                "|-------|------|----------|-----------------|",
             ]
         else:
             lines = [
-                "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |",
-                "|------|------|--------|------|------|------|------|-----------|",
+                f"| 指数 | {self._get_indices_last_column_label()} | 涨跌幅 | 成交额(亿) |",
+                "|------|------|--------|-----------|",
             ]
         for idx in overview.indices:
             arrow = self._get_index_change_arrow(idx.change_pct)
             amount_raw = idx.amount or 0.0
             amount_str = self._format_turnover_value(amount_raw)
             lines.append(
-                f"| {idx.name} | {idx.current:.2f} | {arrow} {idx.change_pct:+.2f}% | "
-                f"{self._format_optional_number(idx.open)} | {self._format_optional_number(idx.high)} | "
-                f"{self._format_optional_number(idx.low)} | {self._format_optional_pct(idx.amplitude)} | {amount_str} |"
+                f"| {idx.name} | {idx.current:.2f} | {arrow} {idx.change_pct:+.2f}% | {amount_str} |"
             )
+        technicals_block = self._build_index_technicals_block(overview)
+        if technicals_block:
+            return "\n".join(lines) + "\n\n" + technicals_block
         return "\n".join(lines)
 
     def _build_sector_block(self, overview: MarketOverview) -> str:
@@ -1494,31 +1854,32 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         lines = []
         language = self._get_review_language()
 
-        def append_ranking(title: str, name_label: str, rows: List[Dict]) -> None:
-            if not rows:
+        def append_pair(title: str, name_label: str, up_rows: List[Dict], down_rows: List[Dict]) -> None:
+            """领涨/领跌并排展示，3 行即可覆盖主要信息，避免四张 5 行表占据版面。"""
+            if not up_rows and not down_rows:
                 return
             if lines:
                 lines.append("")
+            up_label = "Leader" if language == "en" else "领涨"
+            down_label = "Laggard" if language == "en" else "领跌"
+            change_label = "Change" if language == "en" else "涨跌幅"
             lines.extend([
                 title,
-                f"| {'Rank' if language == 'en' else '排名'} | {name_label} | {'Change' if language == 'en' else '涨跌幅'} |",
-                "|------|------|--------|",
+                f"| {up_label} | {change_label} | {down_label} | {change_label} |",
+                "|------|--------|------|--------|",
             ])
-            for rank, item in enumerate(rows[:5], 1):
+            for rank in range(3):
+                up_item = up_rows[rank] if rank < len(up_rows) else {}
+                down_item = down_rows[rank] if rank < len(down_rows) else {}
                 lines.append(
-                    f"| {rank} | {item.get('name', '-')} | {self._format_signed_pct(item.get('change_pct'))} |"
+                    f"| {up_item.get('name', '-')} | {self._format_signed_pct(up_item.get('change_pct'))} | "
+                    f"{down_item.get('name', '-')} | {self._format_signed_pct(down_item.get('change_pct'))} |"
                 )
 
-        if language == "en":
-            append_ranking("#### Leading Industry Sectors", "Sector", overview.top_sectors)
-            append_ranking("#### Lagging Industry Sectors", "Sector", overview.bottom_sectors)
-            append_ranking("#### Leading Concept Themes", "Concept", overview.top_concepts)
-            append_ranking("#### Lagging Concept Themes", "Concept", overview.bottom_concepts)
-        else:
-            append_ranking("#### 行业板块领涨 Top 5", "行业板块", overview.top_sectors)
-            append_ranking("#### 行业板块领跌 Top 5", "行业板块", overview.bottom_sectors)
-            append_ranking("#### 概念板块领涨 Top 5", "概念板块", overview.top_concepts)
-            append_ranking("#### 概念板块领跌 Top 5", "概念板块", overview.bottom_concepts)
+        industry_label = "Industry" if language == "en" else "行业板块"
+        concept_label = "Concept" if language == "en" else "概念板块"
+        append_pair(f"#### {industry_label} Top 3", industry_label, overview.top_sectors, overview.bottom_sectors)
+        append_pair(f"#### {concept_label} Top 3", concept_label, overview.top_concepts, overview.bottom_concepts)
         return "\n".join(lines)
 
     def _build_news_block(self, news: List) -> str:
@@ -1688,12 +2049,65 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 label = "震荡"
             else:
                 label = "偏弱"
+
+        # 数值一致性守卫：综合分由个股宽度主导时，温度标签可能与指数方向自相矛盾
+        # （如「55/100 偏暖」但主要指数全线收绿），此时改用「结构分化」并显式给出背离事实。
+        divergence_reason = self._build_breadth_index_divergence_reason(
+            overview,
+            index_score=index_score,
+            breadth_score=breadth_score,
+            index_available=index_available,
+            breadth_available=breadth_available,
+        )
+        if divergence_reason:
+            label = "divergent" if self._get_review_language() == "en" else "结构分化"
+
         return {
             "score": score,
             "temperature_label": label,
             "dimensions": dimensions,
             "data_quality": data_quality,
+            "divergence_reason": divergence_reason,
         }
+
+    def _build_breadth_index_divergence_reason(
+        self,
+        overview: MarketOverview,
+        *,
+        index_score: int,
+        breadth_score: int,
+        index_available: bool,
+        breadth_available: bool,
+    ) -> str:
+        """指数与个股宽度明显反向时返回背离事实描述，用于修正温度标签并作为依据。"""
+        if not index_available or not breadth_available:
+            return ""
+        index_changes = self._get_directional_index_changes(overview)
+        if not index_changes:
+            return ""
+        participants = overview.up_count + overview.down_count
+        if participants <= 0:
+            return ""
+        up_ratio = overview.up_count / participants
+        avg_change = sum(index_changes) / len(index_changes)
+        language = self._get_review_language()
+
+        index_down_breadth_up = all(change < 0 for change in index_changes) and up_ratio > 0.5
+        index_up_breadth_down = all(change > 0 for change in index_changes) and up_ratio < 0.5
+        if not (index_down_breadth_up or index_up_breadth_down):
+            return ""
+
+        if language == "en":
+            direction = "indices down while breadth up" if index_down_breadth_up else "indices up while breadth down"
+            return (
+                f"breadth/index divergence ({direction}): average index change {avg_change:+.2f}%, "
+                f"advancers ratio {up_ratio:.0%}"
+            )
+        direction = "指数全跌但个股偏强" if index_down_breadth_up else "指数全涨但个股偏弱"
+        return (
+            f"指数与个股背离（{direction}）：主要指数平均 {avg_change:+.2f}%，"
+            f"上涨家数占比 {up_ratio:.0%}"
+        )
 
     def _build_market_temperature(self, overview: MarketOverview) -> tuple[int, str]:
         scores = self._build_market_light_scores(overview)
@@ -1703,15 +2117,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
     def _build_output_template_sections(self, review_language: str) -> str:
         """Build LLM output sections according to market data capabilities."""
+        # 交易计划章节名随阶段切换：盘前是当日开盘计划，盘中是收盘前计划，盘后写下一交易日计划。
+        phase_kind = self._report_phase_kind()
+        plan_title = "明日交易计划"
+        outlook_title = "Outlook"
+        if phase_kind == "premarket":
+            plan_title = "今日交易计划"
+            outlook_title = "Opening Plan"
+        elif phase_kind == "intraday":
+            plan_title = "收盘前计划"
+            outlook_title = "Session Plan"
+
         if review_language == "en":
             if self.profile.has_market_stats and self.profile.has_sector_rankings:
-                return """### 3. Fund Flows
+                return f"""### 3. Fund Flows
 (Interpret what turnover, participation, and flow signals imply.)
 
 ### 4. Sector Highlights
 (Distinguish industry-sector moves from concept/theme moves, then analyze drivers and persistence.)
 
-### 5. Outlook
+### 5. {outlook_title}
 (Provide the near-term outlook based on price action and news.)
 
 ### 6. Risk Alerts
@@ -1733,7 +2158,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             sections.extend([
                 f"""### {section_number}. News Catalysts
 (Connect recent news to index price action and macro/external-market clues. Do not infer unsupported breadth, fund-flow, or sector-ranking data.)""",
-                f"""### {section_number + 1}. Outlook
+                f"""### {section_number + 1}. {outlook_title}
 (Provide the near-term outlook based on index price action and the available news.)""",
                 f"""### {section_number + 2}. Risk Alerts
 (List the main risks to monitor.)""",
@@ -1743,7 +2168,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return "\n\n".join(sections)
 
         if self.profile.has_market_stats and self.profile.has_sector_rankings:
-            return """### 三、板块主线
+            return f"""### 三、板块主线
 （区分行业板块与概念题材，分析领涨/领跌背后的逻辑、持续性和是否形成主线）
 
 ### 四、资金与情绪
@@ -1752,7 +2177,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 ### 五、消息催化
 （结合近三日新闻，提炼真正影响明日交易的催化或扰动）
 
-### 六、明日交易计划
+### 六、{plan_title}
 （给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）
 
 ### 七、风险提示
@@ -1775,7 +2200,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "消息催化",
             "（结合近三日新闻和指数表现，提炼真正影响明日交易的催化或扰动；不要推断未提供的资金流、市场宽度或板块榜）",
         )
-        add_section("明日交易计划", "（给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）")
+        add_section(plan_title, "（给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）")
         add_section("风险提示", "（列出需要关注的风险点；最后补充“建议仅供参考，不构成投资建议”。）")
         return "\n\n".join(sections)
 
@@ -1786,11 +2211,30 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         # write the entire shell, headings, guidance and conclusion in Korean.
         shell_language_label = "Korean (한국어)" if self._get_output_language() == "ko" else "English"
 
-        # 指数行情信息（简洁格式，不用emoji）
+        # 指数行情信息（简洁格式，不用emoji）；有均线时补 MA20 偏离与 20 日区间作为支撑压力锚点
+        index_technicals = self._get_index_technicals(overview)
         indices_text = ""
         for idx in overview.indices:
             direction = "↑" if idx.change_pct > 0 else "↓" if idx.change_pct < 0 else "-"
-            indices_text += f"- {idx.name}: {idx.current:.2f} ({direction}{abs(idx.change_pct):.2f}%)\n"
+            line = f"- {idx.name}: {idx.current:.2f} ({direction}{abs(idx.change_pct):.2f}%)"
+            stats = index_technicals.get(idx.code)
+            if stats and stats.get("ma20") and idx.current and idx.current > 0:
+                deviation = (idx.current / stats["ma20"] - 1) * 100
+                if review_language == "en":
+                    line += (
+                        f" | MA5 {stats['ma5']:.2f} | MA20 {stats['ma20']:.2f} "
+                        f"({deviation:+.2f}% vs MA20) | 20-day range "
+                        f"{stats['range_low']:.0f}-{stats['range_high']:.0f}"
+                    )
+                else:
+                    line += (
+                        f"｜MA5 {stats['ma5']:.2f}｜MA20 {stats['ma20']:.2f}"
+                        f"（距 {deviation:+.2f}%）｜20日区间 "
+                        f"{stats['range_low']:.0f}-{stats['range_high']:.0f}"
+                    )
+            indices_text += line + "\n"
+
+        baseline_block = self._build_baseline_block(overview)
         
         # 板块信息
         top_sectors_text = self._format_ranking_summary(overview.top_sectors)
@@ -1896,6 +2340,33 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             if data_limit_lines:
                 data_limits_block = "## 数据边界\n" + "\n".join(data_limit_lines)
 
+        # 市场阶段约束：盘前/盘中/盘后分别限定可用口径，unknown 时不插入任何额外约束
+        phase_kind = self._report_phase_kind()
+        phase_label = self._market_phase_label(review_language)
+        phase_block = self._build_phase_prompt_block()
+        effective_bar_date = self._get_effective_bar_date()
+        phase_requirement_en = ""
+        phase_requirement_zh = ""
+        if phase_kind == "premarket":
+            basis_en = effective_bar_date or "the latest completed session"
+            phase_requirement_en = (
+                f"- Phase discipline: this is a {phase_label} report. Do not describe today's session as closed or finished; "
+                f"index, breadth, and turnover figures are {basis_en} close data, and the plan must target today's session.\n"
+            )
+            phase_requirement_zh = (
+                f"- 【时段】当前为{phase_label}，禁止描述「今日已收盘/今日全天走势」；指数、涨跌家数与成交额均为"
+                f"{effective_bar_date or '上一交易日'}收盘口径，交易计划面向今日盘中。\n"
+            )
+        elif phase_kind == "intraday":
+            phase_requirement_en = (
+                f"- Phase discipline: this is a {phase_label} report. The session is still open, so mark data as an "
+                "intraday snapshot, never as a full-day close, and end with what still needs close confirmation.\n"
+            )
+            phase_requirement_zh = (
+                f"- 【时段】当前为{phase_label}，今日尚未收盘；描述指数与成交额时必须标注「盘中/截至当前」，"
+                "禁止使用「全天/收盘」口径，并说明哪些结论仍需收盘确认。\n"
+            )
+
         data_no_indices_hint = (
             "注意：由于行情数据获取失败，请主要根据【市场新闻】进行定性分析和总结，不要编造具体的指数点位。"
             if not indices_text
@@ -1920,6 +2391,16 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 if self.profile.has_market_stats
                 else "2-3 sentences summarizing overall market tone, index moves, and available news context."
             )
+            if phase_kind == "premarket":
+                market_summary_hint = (
+                    "2-3 sentences recapping the previous session's close (state the date) "
+                    "and the key tension for today's open."
+                )
+            elif phase_kind == "intraday":
+                market_summary_hint = (
+                    "2-3 sentences describing the current intraday state (not yet closed) "
+                    "and the key tension before the close."
+                )
         else:
             indices_placeholder = indices_text if indices_text else "数据暂不可用（指数行情接口异常）"
             news_placeholder = news_text if news_text else "暂无相关新闻"
@@ -1934,17 +2415,33 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 if self.profile.has_market_stats
                 else "2-3句话概括指数表现、新闻线索和整体风险状态，不要补写未提供的市场宽度或资金流数据"
             )
+            if phase_kind == "premarket":
+                market_summary_hint = "2-3句话概括上一交易日收盘状态（写明日期）和今日开盘前的核心矛盾"
+            elif phase_kind == "intraday":
+                market_summary_hint = "2-3句话概括当前盘中状态（截至报告时刻、未收盘）和收盘前的核心矛盾"
 
         output_template_sections = self._build_output_template_sections(review_language)
         zh_market_scope_name = self._get_market_scope_name("zh")
         zh_report_title = f"{overview.date} 大盘复盘"
         if self.region in ("jp", "kr"):
             zh_report_title = f"{overview.date} {zh_market_scope_name}大盘复盘"
-        workflow_hint = (
-            "报告要像交易员盘后工作台：先给结论，再按数据表、主线、催化、计划展开"
+        if phase_label:
+            zh_report_title = f"{zh_report_title}（{phase_label}）"
+        workflow_body = (
+            "先给结论，再按数据表、主线、催化、计划展开"
             if self.profile.has_market_stats or self.profile.has_sector_rankings
-            else "报告要像交易员盘后工作台：先给结论，再按指数、新闻催化和计划展开"
+            else "先给结论，再按指数、新闻催化和计划展开"
         )
+        workflow_hint = (
+            f"报告要像交易员盘后工作台：{workflow_body}"
+            if phase_kind == "postmarket"
+            else f"报告要像交易员盘前、盘中工作台：{workflow_body}"
+        )
+        intro_hint = "一句话给出今日市场状态、核心矛盾和明日优先观察方向。"
+        if phase_kind == "premarket":
+            intro_hint = "一句话给出上一交易日状态、核心矛盾和今日优先观察方向。"
+        elif phase_kind == "intraday":
+            intro_hint = "一句话给出当前盘中状态、核心矛盾和收盘前优先观察方向。"
 
         if review_language == "en":
             report_title = self._get_review_title(overview.date).removeprefix("## ").strip()
@@ -1957,11 +2454,17 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 - Use emoji sparingly in headings (at most one per heading)
 - The entire fixed shell, headings, guidance, and conclusion must be in {shell_language_label}
 {data_boundary_requirement}
-
+- Be concise: keep the whole report under 900 words, at most 3 bullets per section, and state each statistic only once
+- Be concrete: every conclusion must be followed by a verifiable number or price level
+- Sector commentary: cover only the top 3 absolute movers, do not list every sector
+- Wording discipline: never describe an all-red index day as "broad rally / risk-on / constructive", and never use "plunge / crash" when the absolute daily move is below 0.5%
+- Baseline discipline: when citing a previous-session comparison, always state the comparison date; if no baseline is provided, do not claim volume expansion or contraction
+{phase_requirement_en}
 ---
 
 # Today's Market Data
 
+{phase_block}
 ## Date
 {overview.date}
 
@@ -1969,6 +2472,8 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
 {indices_placeholder}
 
 {stats_block}
+
+{baseline_block}
 
 {sector_block}
 
@@ -2011,11 +2516,17 @@ Output the report content directly, no extra commentary.
 - {workflow_hint}
 - 不要重复列出已由系统注入的表格数据；正文负责解释表格背后的含义
 {data_boundary_requirement}
-
+- 【简洁】全文控制在 900 字以内，每个章节最多 3 条要点，同一数据（成交额、家数、涨跌停）只说明一次，后续不得复述
+- 【直观】每个结论后面必须跟一个可验证的数字或点位，没有数据支撑的判断不要写
+- 【板块】只点评涨跌幅绝对值最大的前 3 个板块，不要逐条罗列
+- 【措辞】主要指数全部收跌时不得使用「普涨/普涨行情/偏暖/强势」等表述；单日涨跌幅绝对值小于 0.5% 时不得使用「大跌/暴跌」
+- 【前值】引用前值对比时必须写明对比基期日期；未提供前值时不得判定「放量/缩量」
+{phase_requirement_zh}
 ---
 
 # 今日市场数据
 
+{phase_block}
 ## 日期
 {overview.date}
 
@@ -2023,6 +2534,8 @@ Output the report content directly, no extra commentary.
 {indices_placeholder}
 
 {stats_block}
+
+{baseline_block}
 
 {sector_block}
 
@@ -2041,7 +2554,7 @@ Output the report content directly, no extra commentary.
 
 ## {zh_report_title}
 
-> 一句话给出今日市场状态、核心矛盾和明日优先观察方向。
+> {intro_hint}
 
 ### 一、盘面总览
 （{market_summary_hint}）
@@ -2065,6 +2578,7 @@ Output the report content directly, no extra commentary.
     ) -> str:
         """使用模板生成复盘报告（无大模型时的备选方案）"""
         template_language = self._get_template_review_language()
+        phase_kind = self._report_phase_kind()
         mood_code = self.profile.mood_index_code
         # 根据 mood_index_code 查找对应指数
         # cn: mood_code="000001"，idx.code 可能为 "sh000001"（以 mood_code 结尾）
@@ -2120,17 +2634,16 @@ Output the report content directly, no extra commentary.
 - **Concept Leaders**: {top_concept_text or "N/A"}
 - **Concept Laggards**: {bottom_concept_text or "N/A"}
 """
-            market_names = {
-                "us": "US Market Recap",
-                "hk": "HK Market Recap",
-                "jp": "Japan Market Recap",
-                "kr": "Korea Market Recap",
-            }
-            market_name = market_names.get(self.region, "A-share Market Recap")
-            report = f"""## {overview.date} {market_name}
+            if phase_kind == "premarket":
+                mood_subject = f"The previous {self._get_market_scope_name(template_language)} session"
+            elif phase_kind == "intraday":
+                mood_subject = f"Today's {self._get_market_scope_name(template_language)} session so far"
+            else:
+                mood_subject = f"Today's {self._get_market_scope_name(template_language)}"
+            report = f"""{self._get_review_title(overview.date)}
 
 ### 1. Market Summary
-Today's {self._get_market_scope_name(template_language)} showed **{market_mood}**.
+{mood_subject} showed **{market_mood}**.
 
 ### 2. Major Indices
 {indices_text or "- No index data available"}
@@ -2188,9 +2701,15 @@ Market conditions can change quickly. The data above is for reference only and d
             if self.profile.has_market_stats
             else ""
         )
-        return f"""## {overview.date} 大盘复盘
+        if phase_kind == "premarket":
+            mood_line = f"上一交易日{market_label}市场整体呈现**{market_mood}**态势，今日开盘优先观察{summary_focus}。"
+        elif phase_kind == "intraday":
+            mood_line = f"今日{market_label}市场盘中呈**{market_mood}**状态（未收盘），收盘前优先观察{summary_focus}。"
+        else:
+            mood_line = f"今日{market_label}市场整体呈现**{market_mood}**态势，优先观察{summary_focus}。"
+        return f"""{self._get_review_title(overview.date)}
 
-> 今日{market_label}市场整体呈现**{market_mood}**态势，优先观察{summary_focus}。
+> {mood_line}
 
 ### 一、盘面总览
 {market_summary_block}
@@ -2225,6 +2744,7 @@ Market conditions can change quickly. The data above is for reference only and d
 
         # 3. 生成复盘报告
         report = self.generate_market_review(overview, news)
+        report = self._ensure_phase_header(report, overview)
         snapshot = self.build_market_light_snapshot(overview) if self._supports_market_light() else None
         structured_payload = self.build_market_review_payload(
             overview,

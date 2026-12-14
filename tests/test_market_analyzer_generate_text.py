@@ -4147,11 +4147,10 @@ Sector text.
         assert "- **Market Signal**: 66/100 (constructive, risk-on)" in result
         assert "- **Breadth**: Advancers 3200 / Decliners 1800 / Flat 100;" in result
         assert "Turnover 14567 (CNY 100m)" in result
-        assert "| Index | Last | Change % | Open | High | Low | Amplitude | Turnover (CNY 100m) |" in result
-        assert "#### Leading Industry Sectors" in result
-        assert "| 1 | AI算力 | +3.25% |" in result
-        assert "#### Lagging Industry Sectors" in result
-        assert "| 1 | 煤炭 | -1.12% |" in result
+        assert "| Index | Last | Change % | Turnover (CNY 100m) |" in result
+        assert "#### Industry Top 3" in result
+        assert "| AI算力 | +3.25% |" in result
+        assert "| 煤炭 | -1.12% |" in result
 
     def test_inject_data_into_review_matches_reference_style_chinese_headings(self):
         from src.market_analyzer import MarketOverview, MarketIndex
@@ -4205,21 +4204,20 @@ Sector text.
         assert "绿灯（可进攻）" not in result
         assert "大盘红绿灯" not in result
         assert "green（可进攻）" not in result
-        assert "信号依据" in result
+        assert "依据：" in result
         signal_line = next(line for line in result.splitlines() if "**盘面信号**" in line)
-        drivers_line = next(line for line in result.splitlines() if "**信号依据**" in line)
         assert signal_line.startswith("- ")
         assert "66/100" in signal_line
         assert "█" not in result
         assert "░" not in result
-        assert "盘面温度" not in drivers_line
-        assert "操作建议" in result
+        assert "盘面温度" not in signal_line
+        assert "建议：" in result
         assert "盘面温度" not in result
         assert "| 上涨/下跌/平盘 | 3200 / 1800 / 100 |" in result
-        assert "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |" in result
-        assert "| 上证指数 | 3300.00 | 🟢 +0.36% | 3288.00 | 3312.00 | 3276.00 | 1.10% | 1450 |" in result
-        assert "#### 行业板块领涨 Top 5" in result
-        assert "| 1 | AI算力 | +3.25% |" in result
+        assert "| 指数 | 最新 | 涨跌幅 | 成交额(亿) |" in result
+        assert "| 上证指数 | 3300.00 | 🟢 +0.36% | 1450 |" in result
+        assert "#### 行业板块 Top 3" in result
+        assert "| AI算力 | +3.25% |" in result
         assert "#### 近三日市场线索" not in result
         assert "AI算力板块走强" not in result
         assert "新闻。" in result
@@ -4243,10 +4241,10 @@ Sector text.
         result = ma._inject_data_into_review(review, overview)
 
         assert "### 三、板块主线" in result
-        assert "#### 行业板块领涨 Top 5" in result
-        assert "| 1 | AI算力 | +3.25% |" in result
-        assert "#### 行业板块领跌 Top 5" in result
-        assert "| 1 | 煤炭 | -1.12% |" in result
+        assert "#### 行业板块 Top 3" in result
+        assert "| AI算力 | +3.25% |" in result
+        assert "#### 行业板块 Top 3" in result
+        assert "| 煤炭 | -1.12% |" in result
 
     def test_review_prompt_marks_missing_market_stats_as_unavailable(self):
         from src.market_analyzer import MarketOverview
@@ -4312,6 +4310,155 @@ Sector text.
         assert "| 涨停/跌停 | 数据暂不可用 | - |" in result
         assert "| 两市成交额 | 数据暂不可用 | - |" in result
 
+    def test_stats_block_renders_previous_session_comparison(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.previous_baseline = {
+            "date": "2026-12-11",
+            "total_amount": 16540.0,
+            "up_count": 2100,
+            "limit_up_count": 45,
+            "indices": {"上证指数": {"close": 3652.4, "change_pct": 0.32}},
+        }
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[MarketIndex(code="sh000001", name="上证指数", current=3629.1, change_pct=-0.65)],
+            up_count=2923,
+            down_count=2479,
+            flat_count=176,
+            limit_up_count=58,
+            limit_down_count=6,
+            total_amount=17228.0,
+        )
+
+        result = ma._build_stats_block(overview)
+
+        assert "**前值对比**（2026-12-11）" in result
+        assert "成交额 16540 → 17228 亿（+4.2%）" in result
+        assert "上涨 2100 → 2923 家" in result
+        assert "涨停 45 → 58 家" in result
+        assert "上证指数 +0.32% → -0.65%" in result
+
+    def test_stats_block_omits_turnover_comparison_when_intraday(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.market_phase_context = self._phase_context("intraday", effective_date="2026-12-14")
+        ma.previous_baseline = {
+            "date": "2026-12-11",
+            "total_amount": 16540.0,
+            "up_count": 2100,
+            "limit_up_count": 45,
+            "indices": {"上证指数": {"close": 3652.4, "change_pct": 0.32}},
+        }
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[MarketIndex(code="sh000001", name="上证指数", current=3629.1, change_pct=-0.65)],
+            up_count=2923,
+            down_count=2479,
+            total_amount=2110.0,
+        )
+
+        result = ma._build_stats_block(overview)
+
+        assert "**前值对比**（2026-12-11）" in result
+        assert "成交额" not in result.split("**前值对比**", 1)[1]
+        assert "上涨 2100 → 2923 家" in result
+        assert "涨停 45 → 58 家" not in result
+        assert "上证指数 +0.32% → -0.65%" in result
+
+    def test_stats_block_omits_comparison_without_baseline(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[MarketIndex(code="sh000001", name="上证指数", current=3629.1, change_pct=-0.65)],
+            up_count=2923,
+            down_count=2479,
+            total_amount=17228.0,
+        )
+
+        assert "前值对比" not in ma._build_stats_block(overview)
+
+    def test_indices_block_appends_moving_average_range(self):
+        import pandas as pd
+
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.data_manager = MagicMock()
+        ma.data_manager.get_daily_data.return_value = (
+            pd.DataFrame(
+                {
+                    "日期": [f"2026-11-{day:02d}" for day in range(1, 26)],
+                    "收盘": [100.0] * 25,
+                    "最高": [101.0] * 25,
+                    "最低": [99.0] * 25,
+                }
+            ),
+            "mock",
+        )
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[
+                MarketIndex(code="sh000001", name="上证指数", current=100.0, change_pct=-0.65),
+                MarketIndex(code="sz399001", name="深证成指", current=100.0, change_pct=-1.03),
+            ],
+        )
+
+        result = ma._build_indices_block(overview)
+
+        assert "#### 均线与20日区间" in result
+        assert "| 指数 | MA5 | MA20 | 距MA20 | 20日区间 |" in result
+        assert "| 上证指数 | 100.00 | 100.00 | +0.00% | 99–101 |" in result
+        assert ma.data_manager.get_daily_data.call_count == 2
+
+    def test_market_signal_flags_breadth_index_divergence(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[
+                MarketIndex(code="sh000001", name="上证指数", current=3629.1, change_pct=-0.65),
+                MarketIndex(code="sz399001", name="深证成指", current=10684.36, change_pct=-1.03),
+                MarketIndex(code="sz399006", name="创业板指", current=2316.96, change_pct=-0.95),
+            ],
+            up_count=2923,
+            down_count=2479,
+            flat_count=176,
+            limit_up_count=58,
+            limit_down_count=6,
+            total_amount=17228.0,
+        )
+
+        snapshot = ma.build_market_light_snapshot(overview)
+
+        assert snapshot["temperature_label"] == "结构分化"
+        assert "指数与个股背离" in snapshot["reasons"][0]
+        assert "主要指数平均 -0.88%" in snapshot["reasons"][0]
+
+    def test_market_signal_keeps_temperature_label_when_direction_agrees(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[MarketIndex(code="sh000001", name="上证指数", current=3629.1, change_pct=1.20)],
+            up_count=3200,
+            down_count=1800,
+            flat_count=100,
+            limit_up_count=88,
+            limit_down_count=5,
+            total_amount=17228.0,
+        )
+
+        snapshot = ma.build_market_light_snapshot(overview)
+
+        assert snapshot["temperature_label"] == "强势"
+
     @pytest.mark.parametrize(
         ("region", "profile_name", "index_code", "index_name", "report_title"),
         [
@@ -4349,8 +4496,8 @@ Index text.
             f"- **Market Signal**: {snapshot['score']}/100 "
             f"({snapshot['temperature_label']}, {snapshot['label']})"
         ) in result
-        assert f"- **Drivers**: {'; '.join(snapshot['reasons'])}" in result
-        assert f"- **Guidance**: {snapshot['guidance']}" in result
+        assert f"| Drivers: {'; '.join(snapshot['reasons'])}" in result
+        assert f"| Guidance: {snapshot['guidance']}" in result
         assert "- **Breadth**:" not in result
 
     @pytest.mark.parametrize(
@@ -4379,7 +4526,7 @@ Index text.
         result = ma._generate_template_review(overview, [])
 
         assert f"- **Market Signal**: {snapshot['score']}/100" in result
-        assert f"- **Guidance**: {snapshot['guidance']}" in result
+        assert f"| Guidance: {snapshot['guidance']}" in result
         assert "- **Breadth**:" not in result
 
     def test_template_review_keeps_market_signal_for_hk_without_breadth_in_chinese(self):
@@ -4399,7 +4546,7 @@ Index text.
         result = ma._generate_template_review(overview, [])
 
         assert f"- **盘面信号**：{snapshot['score']}/100" in result
-        assert f"- **操作建议**：{snapshot['guidance']}" in result
+        assert f"建议：{snapshot['guidance']}" in result
         assert "| 上涨/下跌/平盘 |" not in result
 
     def test_generate_template_review_uses_configured_red_up_markers_in_english_fallback(self):
@@ -4968,8 +5115,8 @@ Index text.
 
         assert "行业领涨: 半导体(+2.35%)" in prompt
         assert "概念领涨: 机器人概念(+4.20%)" in prompt
-        assert "#### 概念板块领涨 Top 5" in table_block
-        assert "| 1 | 机器人概念 | +4.20% |" in table_block
+        assert "#### 概念板块 Top 3" in table_block
+        assert "| 机器人概念 | +4.20% |" in table_block
         assert payload["sectors"]["top"][0]["name"] == "半导体"
         assert payload["concepts"]["top"][0]["name"] == "机器人概念"
 
@@ -5062,3 +5209,104 @@ Index text.
         assert violations == [], (
             f"market_analyzer.py still accesses private Analyzer attributes: {violations}"
         )
+
+
+    def _phase_context(self, phase, effective_date="2026-12-11"):
+        return {
+            "market": "cn",
+            "phase": phase,
+            "market_local_time": "2026-12-14T09:00:00+08:00",
+            "session_date": "2026-12-14",
+            "effective_daily_bar_date": effective_date,
+            "is_trading_day": True,
+            "is_market_open_now": False,
+            "is_partial_bar": False,
+        }
+
+    def test_market_review_phase_premarket_frames_previous_session(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.market_phase_context = self._phase_context("premarket")
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[MarketIndex(code="sh000016", name="上证50", current=2799.54, change_pct=-0.82)],
+        )
+
+        assert ma._get_review_title("2026-12-14") == "## 2026-12-14 大盘复盘（盘前）"
+
+        report = ma._ensure_phase_header(
+            f"{ma._get_review_title('2026-12-14')}\n\n### 一、盘面总览\n正文",
+            overview,
+        )
+        assert "> 报告时段：盘前｜数据口径：2026-12-11 收盘" in report
+        assert "以下盘面数据均为上一交易日结果" in report
+
+        prompt = ma._build_review_prompt(overview, [])
+        assert "当前市场阶段：盘前" in prompt
+        assert "禁止描述「今日已收盘/今日全天走势」" in prompt
+        assert "## 2026-12-14 大盘复盘（盘前）" in prompt
+        assert "2-3句话概括上一交易日收盘状态" in prompt
+        assert "### 六、今日交易计划" in prompt
+        assert "### 六、明日交易计划" not in prompt
+
+        assert "| 指数 | 上一交易日收盘 | 涨跌幅 | 成交额(亿) |" in ma._build_indices_block(overview)
+
+        ma.config.report_language = "en"
+        assert ma._get_review_title("2026-12-14") == "## 2026-12-14 A-share Market Recap (pre-market)"
+
+    def test_market_review_phase_intraday_marks_partial_session(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.market_phase_context = self._phase_context("intraday", effective_date="2026-12-14")
+        overview = MarketOverview(
+            date="2026-12-14",
+            indices=[MarketIndex(code="sh000016", name="上证50", current=2799.54, change_pct=-0.82)],
+        )
+
+        assert ma._get_review_title("2026-12-14") == "## 2026-12-14 大盘复盘（盘中）"
+        report = ma._ensure_phase_header(
+            f"{ma._get_review_title('2026-12-14')}\n\n### 一、盘面总览\n正文",
+            overview,
+        )
+        assert "今日尚未收盘" in report
+
+        prompt = ma._build_review_prompt(overview, [])
+        assert "当前市场阶段：盘中" in prompt
+        assert "### 六、收盘前计划" in prompt
+        assert "### 六、明日交易计划" not in prompt
+        assert "| 指数 | 最新（盘中） | 涨跌幅 | 成交额(亿) |" in ma._build_indices_block(overview)
+
+    def test_market_review_without_phase_context_keeps_legacy_layout(self):
+        from src.market_analyzer import MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(date="2026-12-14")
+
+        assert ma._get_review_title("2026-12-14") == "## 2026-12-14 大盘复盘"
+        assert ma._ensure_phase_header("## 2026-12-14 大盘复盘\n\n正文", overview) == (
+            "## 2026-12-14 大盘复盘\n\n正文"
+        )
+
+        prompt = ma._build_review_prompt(overview, [])
+        assert "## 2026-12-14 大盘复盘\n" in prompt
+        assert "市场阶段上下文" not in prompt
+        assert "### 六、明日交易计划" in prompt
+
+    def test_market_review_payload_carries_market_phase(self):
+        from src.core.market_profile import US_PROFILE
+        from src.market_analyzer import MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        ma.region = "us"
+        ma.profile = US_PROFILE
+        ma.market_phase_context = self._phase_context("postmarket")
+        payload = ma.build_market_review_payload(
+            MarketOverview(date="2026-12-14"),
+            [],
+            "## 2026-12-14 US Market Recap (post-market)\n\n正文",
+        )
+
+        assert payload["market_phase"]["phase"] == "postmarket"
+        assert payload["title"] == "2026-12-14 US Market Recap (post-market)"
